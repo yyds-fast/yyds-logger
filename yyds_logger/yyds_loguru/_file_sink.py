@@ -1,10 +1,13 @@
+import collections
 import datetime
 import decimal
 import glob
+import math
 import numbers
 import os
 import shutil
 import string
+import sys
 import threading
 import weakref
 from functools import partial
@@ -108,18 +111,29 @@ class Compression:
 class Retention:
     @staticmethod
     def retention_count(logs, number):
-        def key_log(log):
-            return (-os.stat(log).st_mtime, log)
+        dated_logs = []
+        for log in logs:
+            try:
+                mtime = os.stat(log).st_mtime
+            except OSError:
+                continue
+            dated_logs.append((-mtime, log))
 
-        for log in sorted(logs, key=key_log)[number:]:
-            os.remove(log)
+        for _, log in sorted(dated_logs)[number:]:
+            try:
+                os.remove(log)
+            except OSError:
+                continue
 
     @staticmethod
     def retention_age(logs, seconds):
         t = datetime.datetime.now().timestamp()
         for log in logs:
-            if os.stat(log).st_mtime <= t - seconds:
-                os.remove(log)
+            try:
+                if os.stat(log).st_mtime <= t - seconds:
+                    os.remove(log)
+            except OSError:
+                continue
 
 
 class Rotation:
@@ -141,7 +155,15 @@ class Rotation:
     @staticmethod
     def rotation_size(message, file, size_limit):
         file.seek(0, 2)
-        return file.tell() + len(message) > size_limit
+        current_size = file.tell()
+        if current_size <= 0:
+            return False
+        if message.isascii():
+            msg_bytes = len(message)
+        else:
+            encoding = getattr(file, "encoding", None) or "utf-8"
+            msg_bytes = len(message.encode(encoding, errors="replace"))
+        return current_size + msg_bytes > size_limit
 
     class RotationTime:
         def __init__(self, step_forward, time_init=None):
@@ -202,6 +224,7 @@ class FileSink:
         compression=None,
         delay=False,
         watch=False,
+        async_compression=False,
         mode="a",
         buffering=1,
         encoding="utf8",
@@ -210,7 +233,7 @@ class FileSink:
         self.encoding = encoding
 
         self._kwargs = {**kwargs, "mode": mode, "buffering": buffering, "encoding": self.encoding}
-        self._path = str(path)
+        self._path = os.path.abspath(os.fspath(path))
         self._lock = _get_file_lock(self._path)
 
         self._glob_patterns = self._make_glob_patterns(self._path)
@@ -232,6 +255,15 @@ class FileSink:
         self._watch = watch
         self._file_dev = -1
         self._file_ino = -1
+
+        self._async_compression = bool(async_compression)
+        self._bg_lock = threading.Lock()
+        self._bg_cond = threading.Condition(self._bg_lock)
+        self._bg_queue = collections.deque()
+        self._bg_thread = None
+        self._bg_pid = None
+        self._bg_stopped = False
+        self._bg_error_callback = None
 
         if not delay:
             with self._lock:
@@ -258,7 +290,6 @@ class FileSink:
 
         if (
             self._size_limit is not None
-            and not self._watch
             and self._rotation_function is self._fast_rotation_fn
         ):
             msg_bytes = self._message_byte_len(message)
@@ -308,13 +339,12 @@ class FileSink:
             if self._watch:
                 self._reopen_if_needed()
 
-            if self._rotation_function is None and not self._watch:
+            if self._rotation_function is None:
                 self._file.write("".join(messages))
                 return
 
             if (
                 self._size_limit is not None
-                and not self._watch
                 and self._rotation_function is self._fast_rotation_fn
             ):
                 if self._is_utf8 and all(m.isascii() for m in messages):
@@ -347,6 +377,7 @@ class FileSink:
                 self._reopen_if_needed()
 
             self._terminate_file(is_rotating=False)
+        self._drain_bg_worker()
 
     def tasks_to_complete(self):
         return []
@@ -404,6 +435,8 @@ class FileSink:
             self._close_file()
             self._create_dirs(filepath)
             self._create_file(filepath)
+        elif self._size_limit is not None and result.st_size < self._file_size:
+            self._file_size = result.st_size
 
     def _terminate_file(self, *, is_rotating=False):
         old_path = self._file_path
@@ -427,18 +460,114 @@ class FileSink:
             set_ctime(new_path, datetime.datetime.now().timestamp())
 
         if is_rotating or self._rotation_function is None:
-            if self._compression_function is not None and old_path is not None:
-                self._compression_function(old_path)
+            if (
+                is_rotating
+                and self._async_compression
+                and not sys.is_finalizing()
+                and (self._compression_function is not None or self._retention_function is not None)
+            ):
+                if self._enqueue_post_rotation(old_path, new_path, is_rotating):
+                    return
+            self._run_post_rotation(old_path, new_path, is_rotating)
 
-            if self._retention_function is not None:
-                logs = {
-                    file
-                    for pattern in self._glob_patterns
-                    for file in glob.glob(pattern)
-                    if os.path.isfile(file)
-                    and (not is_rotating or os.path.abspath(file) != new_path)
-                }
-                self._retention_function(list(logs))
+    def _run_post_rotation(self, old_path, new_path, is_rotating):
+        compression_error = None
+        if self._compression_function is not None and old_path is not None:
+            try:
+                self._compression_function(old_path)
+            except Exception as exc:
+                compression_error = exc
+
+        if self._retention_function is not None:
+            logs = {
+                file
+                for pattern in self._glob_patterns
+                for file in glob.glob(pattern)
+                if os.path.isfile(file)
+                and (not is_rotating or os.path.abspath(file) != new_path)
+            }
+            self._retention_function(list(logs))
+
+        if compression_error is not None:
+            raise compression_error
+
+    def _bg_worker(self, queue_obj, cond_obj):
+        while True:
+            with cond_obj:
+                while not queue_obj:
+                    cond_obj.wait()
+                item = queue_obj.popleft()
+            if item is None:
+                return
+            old_path, new_path, is_rotating = item
+            try:
+                self._run_post_rotation(old_path, new_path, is_rotating)
+            except Exception as exc:
+                callback = self._bg_error_callback
+                if callback is not None:
+                    try:
+                        callback(exc)
+                    except Exception:
+                        pass
+
+    def _enqueue_post_rotation(self, old_path, new_path, is_rotating):
+        pid = os.getpid()
+        if self._bg_pid != pid:
+            self._bg_lock = threading.Lock()
+            self._bg_cond = threading.Condition(self._bg_lock)
+            self._bg_queue = collections.deque()
+            self._bg_thread = None
+            self._bg_stopped = False
+            self._bg_pid = pid
+        with self._bg_cond:
+            if self._bg_stopped or len(self._bg_queue) >= 32:
+                return False
+            self._bg_queue.append((old_path, new_path, is_rotating))
+            if self._bg_thread is None or not self._bg_thread.is_alive():
+                worker = threading.Thread(
+                    target=self._bg_worker,
+                    args=(self._bg_queue, self._bg_cond),
+                    daemon=True,
+                    name="loguru-compress",
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self._bg_queue.pop()
+                    return False
+                self._bg_thread = worker
+            self._bg_cond.notify()
+            return True
+
+    def _drain_bg_worker(self):
+        if self._bg_pid != os.getpid():
+            return
+        pending = []
+        worker = None
+        with self._bg_cond:
+            self._bg_stopped = True
+            worker = self._bg_thread
+            if worker is not None and worker.is_alive() and not sys.is_finalizing():
+                self._bg_queue.append(None)
+                self._bg_cond.notify_all()
+            else:
+                while self._bg_queue:
+                    item = self._bg_queue.popleft()
+                    if item is not None:
+                        pending.append(item)
+                worker = None
+        if worker is not None:
+            worker.join()
+        for old_path, new_path, is_rotating in pending:
+            try:
+                self._run_post_rotation(old_path, new_path, is_rotating)
+            except Exception as exc:
+                callback = self._bg_error_callback
+                if callback is not None:
+                    try:
+                        callback(exc)
+                    except Exception:
+                        pass
 
     @staticmethod
     def _make_glob_patterns(path):
@@ -477,11 +606,17 @@ class FileSink:
                 step_forward = partial(Rotation.forward_weekday, weekday=day)
                 return Rotation.RotationTime(step_forward, time)
             raise ValueError("Cannot parse rotation from: '%s'" % rotation)
+        if isinstance(rotation, bool):
+            raise ValueError("Invalid rotation: boolean values are not supported")
         if isinstance(rotation, (numbers.Real, decimal.Decimal)):
+            if not math.isfinite(float(rotation)) or rotation <= 0:
+                raise ValueError("Invalid rotation size: must be a positive finite number")
             return partial(Rotation.rotation_size, size_limit=rotation)
         if isinstance(rotation, datetime.time):
             return Rotation.RotationTime(Rotation.forward_day, rotation)
         if isinstance(rotation, datetime.timedelta):
+            if rotation.total_seconds() <= 0:
+                raise ValueError("Invalid rotation interval: must be positive")
             step_forward = partial(Rotation.forward_interval, interval=rotation)
             return Rotation.RotationTime(step_forward)
         if callable(rotation):

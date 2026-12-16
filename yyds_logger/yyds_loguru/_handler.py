@@ -5,6 +5,7 @@ import math
 import multiprocessing
 import os
 import queue
+import sys
 import threading
 from contextlib import contextmanager
 from multiprocessing.reduction import ForkingPickler
@@ -314,6 +315,10 @@ class Handler:
         self._enqueue_state_lock = create_handler_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0
+        self._cutover_gate = None
+
+        if hasattr(self._sink, "_bg_error_callback"):
+            self._sink._bg_error_callback = self._on_sink_bg_error
 
         if self._is_formatter_dynamic:
             if self._colorize:
@@ -538,8 +543,17 @@ class Handler:
             )
             self._thread.start()
 
+    def _on_sink_bg_error(self, exc):
+        with self._counter_lock:
+            self._sink_errors += 1
+        self._last_error = exc
+        self._error_interceptor.print(None, exception=exc)
+
     def _enqueue_or_write(self, message, record):
         if not self._enqueue:
+            gate = self._cutover_gate
+            if gate is not None:
+                gate.wait()
             with self._protected_lock():
                 if self._stopped:
                     return
@@ -660,10 +674,11 @@ class Handler:
                     self._enqueue_drained_cond.wait(timeout=remaining)
 
         with self._protected_lock():
-            if not self._queue_stop_sent:
-                self._put_control(None, timeout=self._remaining(deadline))
-                self._queue_stop_sent = True
             writer = self._thread
+            if not self._queue_stop_sent:
+                if writer is not None and writer.is_alive():
+                    self._put_control(None, timeout=self._remaining(deadline))
+                self._queue_stop_sent = True
 
         if writer is not None:
             self._wait_thread(writer, self._remaining(deadline), "stopping")
@@ -676,6 +691,14 @@ class Handler:
             return
         if self._queue_backend == "thread" and self._owner_process_pid != os.getpid():
             return
+        if self._owner_process_pid == os.getpid():
+            writer = self._thread
+            if writer is None or not writer.is_alive():
+                if self._stopped:
+                    return
+                raise RuntimeError(
+                    "Loguru handler #%d writer thread is not alive" % self._id
+                )
         effective_timeout = (
             self._shutdown_timeout if timeout is _DEFAULT_TIMEOUT else timeout
         )
@@ -756,31 +779,44 @@ class Handler:
         # daemon waiter and let subsequent cleanup attempts wait for that same
         # operation.  This avoids invoking ``join_thread()`` concurrently when
         # a first bounded attempt is still stuck in a broken feeder thread.
+        run_inline = False
         with self._queue_join_lock:
             if not self._queue_close_called:
                 self._queue.close()
                 self._queue_close_called = True
             if not self._queue_join_started:
                 self._queue_join_started = True
+                if timeout is None or sys.is_finalizing():
+                    run_inline = True
+                else:
+                    def join_queue():
+                        try:
+                            join_thread()
+                        except BaseException as exc:
+                            self._queue_join_error = exc
+                        finally:
+                            self._queue_join_event.set()
 
-                def join_queue():
+                    join_worker = Thread(
+                        target=join_queue,
+                        daemon=True,
+                        name="loguru-queue-join-%d" % self._id,
+                    )
                     try:
-                        join_thread()
-                    except BaseException as exc:
-                        self._queue_join_error = exc
-                    finally:
-                        self._queue_join_event.set()
+                        join_worker.start()
+                    except RuntimeError:
+                        run_inline = True
+                    except BaseException:
+                        self._queue_join_started = False
+                        raise
 
-                join_worker = Thread(
-                    target=join_queue,
-                    daemon=True,
-                    name="loguru-queue-join-%d" % self._id,
-                )
-                try:
-                    join_worker.start()
-                except BaseException:
-                    self._queue_join_started = False
-                    raise
+        if run_inline:
+            try:
+                join_thread()
+            except BaseException as exc:
+                self._queue_join_error = exc
+            finally:
+                self._queue_join_event.set()
 
         if timeout is None:
             self._queue_join_event.wait()
@@ -791,28 +827,40 @@ class Handler:
         self._queue_closed = True
 
     def _stop_sink(self, timeout):
+        run_inline = False
         with self._sink_stop_lock:
             if not self._sink_stop_started:
                 self._sink_stop_started = True
+                if timeout is None or sys.is_finalizing():
+                    run_inline = True
+                else:
+                    def stop_sink():
+                        try:
+                            self._sink.stop()
+                        except BaseException as exc:  # preserve user sink failures
+                            self._sink_stop_error = exc
+                        finally:
+                            self._sink_stop_event.set()
 
-                def stop_sink():
+                    sink_thread = Thread(
+                        target=stop_sink,
+                        daemon=True,
+                        name="loguru-sink-stop-%d" % self._id,
+                    )
                     try:
-                        self._sink.stop()
-                    except BaseException as exc:  # preserve user sink failures
-                        self._sink_stop_error = exc
-                    finally:
-                        self._sink_stop_event.set()
-
-                sink_thread = Thread(
-                    target=stop_sink,
-                    daemon=True,
-                    name="loguru-sink-stop-%d" % self._id,
-                )
-                try:
-                    sink_thread.start()
-                except BaseException:
-                    self._sink_stop_started = False
-                    raise
+                        sink_thread.start()
+                    except RuntimeError:
+                        run_inline = True
+                    except BaseException:
+                        self._sink_stop_started = False
+                        raise
+        if run_inline:
+            try:
+                self._sink.stop()
+            except BaseException as exc:  # preserve user sink failures
+                self._sink_stop_error = exc
+            finally:
+                self._sink_stop_event.set()
         if timeout is None:
             self._sink_stop_event.wait()
         elif not self._sink_stop_event.wait(timeout=max(0.0, float(timeout))):
@@ -924,6 +972,9 @@ class Handler:
     def _flush_pending_writes(self, lock, pending_writes):
         if not pending_writes:
             return
+        gate = self._cutover_gate
+        if gate is not None:
+            gate.wait()
         sink = self._sink
         with lock:
             if (
@@ -937,8 +988,9 @@ class Handler:
                     return
                 except Exception as exc:
                     idx = getattr(exc, "_batch_index", None)
+                    failed_count = len(pending_writes) if idx is None else 1
                     with self._counter_lock:
-                        self._sink_errors += 1
+                        self._sink_errors += failed_count
                     self._last_error = exc
                     if idx is None:
                         self._error_interceptor.print(pending_writes[0].record, exception=exc)
@@ -1054,6 +1106,7 @@ class Handler:
         state["_enqueue_state_lock"] = None
         state["_enqueue_drained_cond"] = None
         state["_active_enqueues"] = 0
+        state["_cutover_gate"] = None
         state["_memoize_dynamic_format"] = None
         # These are process-local coordination primitives and cannot be
         # pickled (notably when a logger is sent through a spawn context).
@@ -1082,6 +1135,10 @@ class Handler:
         self._enqueue_state_lock = create_handler_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0
+        self._cutover_gate = None
+
+        if hasattr(self._sink, "_bg_error_callback"):
+            self._sink._bg_error_callback = self._on_sink_bg_error
         self._queue_join_event = threading.Event()
         self._queue_join_lock = create_handler_lock()
         self._sink_stop_event = threading.Event()

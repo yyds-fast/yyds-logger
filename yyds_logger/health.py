@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from datetime import datetime
@@ -20,6 +21,14 @@ def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
 class LogHealthChecker:
     """Check disk, process memory, and local log-file health."""
 
@@ -33,18 +42,20 @@ class LogHealthChecker:
         self.language = str(language).strip().lower()
         if self.language not in {"zh", "en"}:
             raise ValueError(get_message(self.language, "ERR_LANGUAGE"))
-        if not 0 <= disk_warning_percent <= 100:
+        if not _is_finite_number(disk_warning_percent) or not 0 <= disk_warning_percent <= 100:
             raise ValueError(get_message(self.language, "ERR_HEALTH_DISK_WARNING"))
-        if not 0 <= disk_critical_percent <= 100:
+        if not _is_finite_number(disk_critical_percent) or not 0 <= disk_critical_percent <= 100:
             raise ValueError(get_message(self.language, "ERR_HEALTH_DISK_CRITICAL"))
         if disk_warning_percent > disk_critical_percent:
             raise ValueError(get_message(self.language, "ERR_HEALTH_THRESHOLD_ORDER"))
-        if memory_warning_mb is not None and memory_warning_mb < 0:
+        if memory_warning_mb is not None and (
+            not _is_finite_number(memory_warning_mb) or memory_warning_mb < 0
+        ):
             raise ValueError(get_message(self.language, "ERR_HEALTH_MEMORY"))
 
         self.disk_warning_percent = float(disk_warning_percent)
         self.disk_critical_percent = float(disk_critical_percent)
-        self.memory_warning_mb = memory_warning_mb
+        self.memory_warning_mb = None if memory_warning_mb is None else float(memory_warning_mb)
         self._process = None
         if psutil is not None:
             try:

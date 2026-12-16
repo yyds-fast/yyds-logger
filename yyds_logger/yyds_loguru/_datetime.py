@@ -25,17 +25,17 @@ def _loguru_datetime_formatter(is_utc, format_string, formatters, dt):
     return format_string % args
 
 
-_LAST_DT_KEY = None
-_LAST_DT_PREFIX = ""
+_LAST_DT = (None, "")
 
 
 def _default_datetime_formatter(dt):
-    global _LAST_DT_KEY, _LAST_DT_PREFIX
+    global _LAST_DT
     key = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
-    if key != _LAST_DT_KEY:
-        _LAST_DT_PREFIX = "%04d-%02d-%02d %02d:%02d:%02d." % key
-        _LAST_DT_KEY = key
-    return "%s%03d" % (_LAST_DT_PREFIX, dt.microsecond // 1000)
+    cached_key, prefix = _LAST_DT
+    if key != cached_key:
+        prefix = "%04d-%02d-%02d %02d:%02d:%02d." % key
+        _LAST_DT = (key, prefix)
+    return "%s%03d" % (prefix, dt.microsecond // 1000)
 
 
 def _short_datetime_formatter(dt):
@@ -156,18 +156,16 @@ class datetime(datetime_):  # noqa: N801
 
 
 _TZ_CACHE = {}
-_LAST_TZ_SECOND = None
-_LAST_TZ_NAMES = None
-_LAST_TZINFO = None
+_LAST_TZ = (None, None, None)
 
 
 def aware_now():
-    global _LAST_TZ_SECOND, _LAST_TZ_NAMES, _LAST_TZINFO
+    global _LAST_TZ
     timestamp = time()
     sec = int(timestamp)
     tz_names = _time.tzname
-    tzinfo = _LAST_TZINFO
-    if sec != _LAST_TZ_SECOND or tz_names != _LAST_TZ_NAMES or tzinfo is None:
+    cached_sec, cached_names, tzinfo = _LAST_TZ
+    if sec != cached_sec or tz_names != cached_names or tzinfo is None:
         local = localtime(timestamp)
 
         try:
@@ -185,8 +183,6 @@ def aware_now():
         if tzinfo is None:
             tzinfo = timezone(timedelta(seconds=seconds), zone)
             _TZ_CACHE[key] = tzinfo
-        _LAST_TZINFO = tzinfo
-        _LAST_TZ_NAMES = tz_names
-        _LAST_TZ_SECOND = sec
+        _LAST_TZ = (sec, tz_names, tzinfo)
 
     return datetime.fromtimestamp(timestamp, tzinfo)

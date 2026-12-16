@@ -103,8 +103,18 @@ def capture_std_logging(logger, level: Union[str, int] = "DEBUG",
                         log_record["module"] = rec_mod
 
                 target_logger = bound_logger.patch(_apply_std_location)
-            target_logger.opt(depth=depth, exception=record.exc_info).log(
-                level_name, record.getMessage()
+            try:
+                message = record.getMessage()
+            except Exception:
+                self.handleError(record)
+                return
+            if record.stack_info:
+                message = f"{message}\n{record.stack_info}"
+            exc_info = record.exc_info
+            if isinstance(exc_info, tuple) and all(item is None for item in exc_info):
+                exc_info = None
+            target_logger.opt(depth=depth, exception=exc_info).log(
+                level_name, message
             )
 
     handler = _InterceptHandler()

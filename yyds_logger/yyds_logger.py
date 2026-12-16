@@ -6,20 +6,20 @@
 # Date  : 2025-01-03
 # Desc  : Enhanced Logger with Loguru (with async support) + Language Option
 
+import gc
 import os
 import re
 import sys
 import time
 import logging
 import asyncio
-import contextlib
 import math
 import traceback
 
 from typing import TYPE_CHECKING, Optional, Dict, Any, List, Tuple, Union
 
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timedelta
 import threading
 import weakref
 from time import monotonic
@@ -30,6 +30,45 @@ from .i18n import LANG_MAP, get_message
 
 if TYPE_CHECKING:
     from .yyds_loguru import Record
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Best-effort check whether ``pid`` currently exists in the OS process table."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = getattr(ctypes, "windll", None)
+            if kernel32 is None:
+                return True
+            process_query_limited_info = 0x1000
+            still_active = 259
+            handle = kernel32.kernel32.OpenProcess(process_query_limited_info, False, pid)
+            if not handle:
+                err = kernel32.kernel32.GetLastError()
+                return err != 87  # ERROR_INVALID_PARAMETER -> PID does not exist
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == still_active
+                return True
+            finally:
+                kernel32.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
 
 
 def _finalize_logger_resources(
@@ -47,18 +86,24 @@ def _finalize_logger_resources(
 
     try:
         if state.get("exception_hook_state") is not None:
-            from .lifecycle import restore_exception_hook_state
+            restore_exc: Any = state.get("restore_exception_state_fn")
+            if restore_exc is None:
+                from .lifecycle import restore_exception_hook_state
 
-            restore_exception_hook_state(state.get("exception_hook_state"))
+                restore_exc = restore_exception_hook_state
+            restore_exc(state.get("exception_hook_state"))
             state["exception_hook_state"] = None
     except BaseException:
         pass
 
     try:
         if state.get("std_logging_state") is not None:
-            from .stdlib_bridge import restore_std_logging_state
+            restore_std: Any = state.get("restore_std_state_fn")
+            if restore_std is None:
+                from .stdlib_bridge import restore_std_logging_state
 
-            state["std_logging_state"] = restore_std_logging_state(
+                restore_std = restore_std_logging_state
+            state["std_logging_state"] = restore_std(
                 state.get("std_logging_state"), strict=False
             )
     except BaseException:
@@ -66,9 +111,12 @@ def _finalize_logger_resources(
 
     try:
         if state.get("signal_state") is not None:
-            from .lifecycle import restore_signal_handler_state
+            restore_sig: Any = state.get("restore_signal_state_fn")
+            if restore_sig is None:
+                from .lifecycle import restore_signal_handler_state
 
-            restore_signal_handler_state(state.get("signal_state"), strict=False)
+                restore_sig = restore_signal_handler_state
+            restore_sig(state.get("signal_state"), strict=False)
             state["signal_state"] = None
     except BaseException:
         pass
@@ -89,31 +137,45 @@ def _finalize_logger_resources(
             for h in handlers
         )
         if has_enqueue:
+            for handler in handlers:
+                if getattr(handler, "_enqueue", False) and getattr(handler, "writer_alive", False):
+                    try:
+                        rem = None if deadline is None else max(0.0, deadline - monotonic())
+                        if rem is None:
+                            handler.complete_queue()
+                        else:
+                            handler.complete_queue(timeout=rem)
+                    except Exception:
+                        pass
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                try:
-                    rem = None if deadline is None else max(0.0, deadline - monotonic())
-                    completer = raw_logger.complete(timeout=rem)
-                    if getattr(completer, "_tasks", None):
-                        async def _drain():
+                tasks = []
+                for handler in handlers:
+                    try:
+                        tasks.extend(handler.tasks_to_complete())
+                    except Exception:
+                        pass
+                if tasks:
+                    async def _drain():
+                        for task in tasks:
                             if deadline is None:
-                                await completer
+                                await task
                             else:
                                 await asyncio.wait_for(
-                                    completer, timeout=max(0.0, deadline - monotonic())
+                                    task, timeout=max(0.0, deadline - monotonic())
                                 )
 
+                    try:
                         asyncio.run(_drain())
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
         rem = None if deadline is None else max(0.0, deadline - monotonic())
         if deadline is None:
             raw_logger.remove()
         else:
             raw_logger.remove(timeout=rem)
         if has_mp:
-            import gc
             gc.collect()
     except BaseException:
         pass
@@ -146,6 +208,10 @@ class LoggerConfig:
     queue_backend: str
     shutdown_timeout: Optional[float]
     defer_format: bool = False
+    rotation: Optional[Any] = None
+    watch: bool = False
+    async_compression: Optional[bool] = None
+    console_enqueue: bool = False
 
 
 class YydsLogger:
@@ -191,9 +257,9 @@ class YydsLogger:
     _file_level_no: float
     _min_level_no: float
     _CONFIG_FIELDS = (
-        "log_dir", "max_size", "retention", "custom_format", "language", "enable_stats",
-        "compression", "serialize", "console_serialize",
-        "console_level", "file_level", "queue_size",
+        "log_dir", "max_size", "rotation", "retention", "custom_format", "language", "enable_stats",
+        "compression", "async_compression", "watch", "serialize", "console_serialize",
+        "console_enqueue", "console_level", "file_level", "queue_size",
         "overflow_policy", "queue_timeout", "queue_backend", "shutdown_timeout",
         "defer_format",
         "process_isolation", "_process_file_name",
@@ -207,7 +273,7 @@ class YydsLogger:
     def __init__(
         self,
         file_name: str,                         # 日志文件基准名（用于区分同目录下不同日志器的日志文件以实现安全隔离操作）
-        log_dir: str = 'logs',                 # 日志保存目录
+        log_dir: Union[str, os.PathLike] = 'logs',  # 日志保存目录（初始化时固化为绝对路径）
         max_size: int = 10,                    # 单个文件最大大小（单位：MB）
         retention: str = '7 days',             # 日志保留策略
         language: str = 'zh',                  # 语言选项，默认为中文
@@ -229,6 +295,10 @@ class YydsLogger:
         queue_backend: str = "auto",          # auto / multiprocessing / thread
         shutdown_timeout: Optional[float] = 30.0, # 队列控制/writer join 的单次等待上限
         defer_format: bool = False,            # 在线程队列 writer 侧执行格式化/序列化
+        rotation: Optional[Any] = None,        # 显式轮转策略（如 '00:00'/'1 day'/'50 MB'）；None 时使用 max_size MB
+        watch: bool = False,                   # 检测外部 logrotate 移动/删除日志文件并自动重建
+        async_compression: Optional[bool] = None,  # 轮转后异步后台压缩与清理；None 时跟随 enqueue
+        console_enqueue: bool = False,         # 控制台输出是否走异步线程队列（适合容器 stdout 采集）
     ) -> None:
         """
         初始化日志记录器。
@@ -264,9 +334,13 @@ class YydsLogger:
             raise ValueError(get_message(language, "ERR_FILE_NAME"))
         self.file_name = file_name
         self._config_lock = threading.RLock()
-        self.log_dir = log_dir
+        self.log_dir = os.path.abspath(os.fspath(log_dir))
         self.max_size = max_size
+        self.rotation = rotation
         self.retention = retention
+        self.watch = bool(watch)
+        self.async_compression = None if async_compression is None else bool(async_compression)
+        self.console_enqueue = bool(console_enqueue)
         
         # 保存新增的参数为实例属性
         self.custom_format = custom_format
@@ -355,6 +429,9 @@ class YydsLogger:
         self._signal_cleanup_default_signal = None
         self._signal_cleanup_error = None
         self._prev_threading_excepthook = None
+        self._restore_exception_fn: Optional[Any] = None
+        self._restore_std_logging_fn: Optional[Any] = None
+        self._restore_signal_fn: Optional[Any] = None
 
         # 语言选项
         self.language = str(language).strip().lower()
@@ -579,10 +656,10 @@ class YydsLogger:
         self._refresh_sink_level_nos()
 
         try:
-            self._configure_logger()
+            self._configure_logger(_install_fallback=True)
         except Exception as exc:
-            # ``_configure_logger()`` already installs its stderr fallback
-            # when a runtime resource (for example the log directory) fails.
+            # ``_configure_logger(_install_fallback=True)`` already installs
+            # its stderr fallback when a runtime resource fails.
             # Keep the logger open so fallback stderr logging remains usable.
             self._cleanup_error = exc
         finally:
@@ -646,6 +723,10 @@ class YydsLogger:
                 queue_backend=self.queue_backend,
                 shutdown_timeout=self.shutdown_timeout,
                 defer_format=bool(self.defer_format),
+                rotation=self.rotation,
+                watch=bool(self.watch),
+                async_compression=self.async_compression,
+                console_enqueue=bool(self.console_enqueue),
             )
 
     def reconfigure(self, **changes: Any) -> LoggerConfig:
@@ -657,6 +738,8 @@ class YydsLogger:
         with self._config_lock:
             self._ensure_open()
             normalized = dict(changes)
+            if "log_dir" in normalized:
+                normalized["log_dir"] = os.path.abspath(os.fspath(normalized["log_dir"]))
             if "language" in normalized:
                 normalized["language"] = str(normalized["language"]).strip().lower()
             if "overflow_policy" in normalized:
@@ -677,15 +760,19 @@ class YydsLogger:
             for name in (
                 "serialize",
                 "console_serialize",
+                "console_enqueue",
                 "process_isolation",
                 "enqueue",
                 "diagnose",
                 "backtrace",
                 "enable_stats",
                 "defer_format",
+                "watch",
             ):
                 if name in normalized:
                     normalized[name] = bool(normalized[name])
+            if "async_compression" in normalized and normalized["async_compression"] is not None:
+                normalized["async_compression"] = bool(normalized["async_compression"])
 
             # Validate against a candidate snapshot before mutating ``self`` so
             # concurrent readers never observe invalid/uncommitted fields.
@@ -723,6 +810,8 @@ class YydsLogger:
             return None
         if isinstance(name, int):
             return name if name >= 0 else None
+        if not isinstance(name, str):
+            return None
         cache = self._level_no_cache
         cached = cache.get(name)
         if cached is not None:
@@ -733,27 +822,24 @@ class YydsLogger:
             no = int(entry[2])
             cache[name] = no
             return no
-        if isinstance(name, str):
-            upper = name.strip().upper()
-            entry = raw_lookup.get(upper)
-            if entry is not None:
-                no = int(entry[2])
-                cache[name] = no
-                return no
+        upper = name.strip().upper()
+        entry = raw_lookup.get(upper)
+        if entry is not None:
+            no = int(entry[2])
+            cache[name] = no
+            return no
         try:
-            no = int(self.logger.level(str(name)).no)
+            no = int(self.logger.level(name).no)
             cache[name] = no
             return no
         except Exception:
-            if isinstance(name, str):
-                upper = name.strip().upper()
-                if upper != name:
-                    try:
-                        no = int(self.logger.level(upper).no)
-                        cache[name] = no
-                        return no
-                    except Exception:
-                        pass
+            if upper != name:
+                try:
+                    no = int(self.logger.level(upper).no)
+                    cache[name] = no
+                    return no
+                except Exception:
+                    pass
             return None
 
     def _safe_level_no(self, name: Any) -> int:
@@ -771,9 +857,12 @@ class YydsLogger:
             isinstance(level_value, str) and level_value.strip().upper() == "OFF"
         )
 
+    def _should_mount_console(self) -> bool:
+        return not self._is_console_disabled(self.console_level) and sys.stdout is not None
+
     def _refresh_sink_level_nos(self) -> None:
         """Refresh derived level thresholds for every active sink."""
-        if self._is_console_disabled(self.console_level):
+        if not self._should_mount_console():
             self._console_level_no = float("inf")
         elif self.console_level is None:
             self._console_level_no = 0
@@ -874,9 +963,17 @@ class YydsLogger:
         # 无需 complete()/gc，也避免无意义地等待全局所有 handler。
         # Derive this from the handlers being retired, not the newly edited
         # ``self.enqueue`` value during reconfiguration.
-        need_drain = bool(
-            wait and any(getattr(handler, "_enqueue", False) for handler in active_handlers.values())
-        )
+        alive_enqueued = [
+            handler
+            for handler in active_handlers.values()
+            if getattr(handler, "_enqueue", False) and getattr(handler, "writer_alive", False)
+        ]
+        all_enqueued = [
+            handler
+            for handler in getattr(self.logger._core, "handlers", {}).values()
+            if getattr(handler, "_enqueue", False)
+        ]
+        need_drain = bool(wait and alive_enqueued)
         need_mp_gc = bool(
             wait
             and any(
@@ -887,11 +984,20 @@ class YydsLogger:
         )
 
         if need_drain:
-            # 在 remove 之前调用 complete()，等待所有 enqueue 队列排空
+            # 在 remove 之前排空活跃的 enqueue 队列；若存在已死亡 writer 则跳过死队列
+            # 避免阻塞或阻碍文件句柄关闭。
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                self._run_complete(deadline=deadline)
+                if all(getattr(h, "writer_alive", False) for h in all_enqueued):
+                    self._run_complete(deadline=deadline)
+                else:
+                    for handler in alive_enqueued:
+                        remaining = self._remaining_timeout(deadline)
+                        if remaining is None:
+                            handler.complete_queue()
+                        else:
+                            handler.complete_queue(timeout=remaining)
             else:
                 # ``remove()`` below still drains via its FIFO stop marker.  A
                 # synchronous close inside an event loop can therefore proceed
@@ -923,7 +1029,6 @@ class YydsLogger:
 
         if need_mp_gc:
             # 强制垃圾回收，确保 multiprocessing.SimpleQueue 及其底层信号灯被释放
-            import gc
             gc.collect()
         if strict and first_error is not None:
             raise RuntimeError("Failed to remove one or more logger handlers") from first_error
@@ -1029,7 +1134,7 @@ class YydsLogger:
             self._ensure_open()
             self._configure_logger()
 
-    def _configure_logger(self) -> None:
+    def _configure_logger(self, *, _install_fallback: bool = False) -> None:
         old_handler_ids = list(self._handler_ids)
         old_config = getattr(self, "_last_good_config", None)
         has_previous_config = old_config is not None
@@ -1072,18 +1177,17 @@ class YydsLogger:
                 file_delay=same_file_path,
             )
             file_handler = staged_handlers[new_handler_ids[-1]]
-            cutover_cm = (
-                (
-                    file_handler._queue_lock
-                    if file_handler._enqueue
-                    else file_handler._protected_lock()
-                )
-                if same_file_path
-                else contextlib.nullcontext()
-            )
+            cutover_gate: Optional[threading.Event] = None
+            if same_file_path:
+                # Gate the new FileSink's first open/write until old handlers
+                # finish draining and closing the file, without acquiring any
+                # handler lock before ``core.lock`` (avoiding AB-BA deadlock
+                # with ``os.fork()`` / ``remove()``).
+                cutover_gate = threading.Event()
+                file_handler._cutover_gate = cutover_gate
 
             old_handlers = {}
-            with cutover_cm:
+            try:
                 old_handlers = self._swap_managed_handlers(
                     old_handler_ids, new_handler_ids, staged_handlers
                 )
@@ -1095,9 +1199,6 @@ class YydsLogger:
                 self._logger_d2 = self.logger.opt(depth=2)
                 self._refresh_sink_level_nos()
                 self._last_good_config = self._config_snapshot()
-                # Retire old handlers before releasing ``cutover_cm`` so the
-                # old FileSink finishes draining and closes the file before the
-                # delayed new FileSink opens and writes to the same path.
                 if old_handlers:
                     self._retire_detached_handlers(
                         old_handlers,
@@ -1105,6 +1206,15 @@ class YydsLogger:
                         strict=False,
                         deadline=self._shutdown_deadline(),
                     )
+            finally:
+                if cutover_gate is not None:
+                    file_handler._cutover_gate = None
+                    cutover_gate.set()
+            if self.process_isolation:
+                try:
+                    self._archive_retention(new_file_path)([])
+                except Exception:
+                    pass
             return
         except Exception as e:
             if committed:
@@ -1124,9 +1234,9 @@ class YydsLogger:
                 raise
             if isinstance(e, (ValueError, TypeError)):
                 raise
-            # 初次配置失败时没有旧 handler，只能提供 stderr 后备输出。
             self._handler_ids = []
-            self._fallback_configuration()
+            if _install_fallback:
+                self._fallback_configuration()
             raise RuntimeError(self._msg('ERR_CONFIG_FAILED', error=str(e))) from e
 
     def _build_staged_handlers(self, log_format: str, *, file_delay: bool = False):
@@ -1134,8 +1244,8 @@ class YydsLogger:
         staged_logger = create_logger(stderr=False, register_atexit=False)
         current_core = self.logger._core
         staged_core = staged_logger._core
-        console_disabled = self._is_console_disabled(self.console_level)
-        reserved_count = 1 if console_disabled else 2
+        mount_console = self._should_mount_console()
+        reserved_count = 2 if mount_console else 1
         with current_core.lock:
             start_id = current_core.handlers_count
             current_core.handlers_count += reserved_count
@@ -1149,7 +1259,7 @@ class YydsLogger:
 
         handler_ids = []
         try:
-            if not console_disabled:
+            if mount_console:
                 handler_ids.append(
                     self._add_console_handler(log_format, target_logger=staged_logger)
                 )
@@ -1255,6 +1365,20 @@ class YydsLogger:
 
         if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0:
             raise ValueError(get_message(lang, 'ERR_MAX_SIZE'))
+
+        rotation = values.get("rotation")
+        if rotation is not None:
+            if isinstance(rotation, bool):
+                raise ValueError("Invalid rotation: boolean values are not supported")
+            if isinstance(rotation, (int, float)) and (
+                not math.isfinite(rotation) or rotation <= 0
+            ):
+                raise ValueError("Invalid rotation size: must be a positive finite number")
+            if isinstance(rotation, timedelta) and rotation.total_seconds() <= 0:
+                raise ValueError("Invalid rotation interval: must be positive")
+            from .yyds_loguru._file_sink import FileSink
+
+            FileSink._make_rotation_function(rotation)
 
         if not isinstance(retention, str) or not retention.strip():
             raise ValueError(get_message(lang, 'ERR_RETENTION'))
@@ -1392,6 +1516,9 @@ class YydsLogger:
         With compression enabled, only archives ending in ``.log.<format>``
         are eligible. Without compression, only rotated ``.log`` files are
         eligible. The active file and files of another sink are never removed.
+        When ``process_isolation=True``, expired rotated archives and expired
+        orphaned ``.pid<old_pid>.log`` files left behind by exited workers of
+        the same ``file_name`` are also cleaned up.
         """
         from .yyds_loguru._string_parsers import parse_duration
 
@@ -1404,21 +1531,76 @@ class YydsLogger:
         archive_suffix = extension
         if self.compression:
             archive_suffix += "." + self.compression.lstrip(".")
+        ts_pattern = (
+            r"\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?"
+            r"(?:\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?|\.\d+)*"
+        )
         archive_pattern = re.compile(
             r"^"
             + re.escape(root)
-            + r"\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?"
-            + r"(?:\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?|\.\d+)*"
+            + ts_pattern
             + re.escape(archive_suffix)
             + r"$"
+        )
+        process_isolated = bool(self.process_isolation)
+        log_dir_abs = os.path.dirname(active_path)
+        pid_prefix = f"{self.file_name}.pid"
+        base_root = os.path.abspath(os.path.join(log_dir_abs, self.file_name))
+        pid_archive_pattern = (
+            re.compile(
+                r"^"
+                + re.escape(base_root)
+                + r"\.pid(?P<pid>\d+)"
+                + ts_pattern
+                + re.escape(archive_suffix)
+                + r"$"
+            )
+            if process_isolated
+            else None
+        )
+        pid_orphan_pattern = (
+            re.compile(
+                r"^"
+                + re.escape(base_root)
+                + r"\.pid(?P<pid>\d+)"
+                + re.escape(extension)
+                + r"$"
+            )
+            if process_isolated
+            else None
         )
         expiry_seconds = duration.total_seconds()
 
         def retain_archives(logs) -> None:
             deadline = time.time() - expiry_seconds
-            for log_path in logs:
-                absolute_path = os.path.abspath(log_path)
-                if absolute_path == active_path or not archive_pattern.match(absolute_path):
+            candidates = {os.path.abspath(p) for p in logs}
+            if process_isolated:
+                try:
+                    with os.scandir(log_dir_abs) as entries:
+                        for entry in entries:
+                            if entry.name.startswith(pid_prefix):
+                                try:
+                                    if entry.is_file():
+                                        candidates.add(os.path.abspath(entry.path))
+                                except OSError:
+                                    continue
+                except OSError:
+                    pass
+            current_pid = os.getpid()
+            for absolute_path in candidates:
+                if absolute_path == active_path:
+                    continue
+                eligible = bool(archive_pattern.match(absolute_path))
+                if not eligible and pid_archive_pattern is not None:
+                    if pid_archive_pattern.match(absolute_path):
+                        eligible = True
+                    elif pid_orphan_pattern is not None:
+                        match = pid_orphan_pattern.match(absolute_path)
+                        if match is not None:
+                            owner_pid = int(match.group("pid"))
+                            if owner_pid != current_pid and not _is_pid_alive(owner_pid):
+                                eligible = True
+                if not eligible:
                     continue
                 try:
                     if os.path.getmtime(absolute_path) <= deadline:
@@ -1429,17 +1611,17 @@ class YydsLogger:
         return retain_archives
 
     def _add_console_handler(self, log_format: str, target_logger=None) -> int:
-        """添加控制台处理器
-        
-        注意：控制台输出不使用 enqueue，避免额外创建 multiprocessing 队列和信号灯。
-        stdout 写入足够快，不需要异步队列缓冲。
+        """添加控制台处理器。
+
+        默认不使用 enqueue（直接写 stdout）；当设置 ``console_enqueue=True`` 时，
+        控制台输出走本地线程队列，避免容器 stdout 管道反压阻塞调用线程。
         """
         kwargs = self._dynamic_level_kwargs(self.console_level)
         target = self.logger if target_logger is None else target_logger
         handler_id = target.add(
             sys.stdout,
             format=log_format,
-            enqueue=False,
+            enqueue=self.console_enqueue,
             diagnose=self.diagnose,
             backtrace=self.backtrace,
             serialize=self.console_serialize,
@@ -1447,7 +1629,7 @@ class YydsLogger:
             queue_size=self.queue_size,
             overflow_policy=self.overflow_policy,
             queue_timeout=self.queue_timeout,
-            queue_backend=self.queue_backend,
+            queue_backend="thread" if self.console_enqueue else self.queue_backend,
             shutdown_timeout=self.shutdown_timeout,
         )
         return handler_id
@@ -1463,12 +1645,22 @@ class YydsLogger:
         kwargs = self._dynamic_level_kwargs(self.file_level)
         main_log_path = os.path.join(self.log_dir, f"{self._process_file_name}.log")
         target = self.logger if target_logger is None else target_logger
+        effective_rotation = (
+            f"{self.max_size} MB" if self.rotation is None else self.rotation
+        )
+        effective_async_compression = (
+            bool(self.enqueue)
+            if self.async_compression is None
+            else bool(self.async_compression)
+        )
         handler_id = target.add(
             main_log_path,
             format=log_format,
-            rotation=f"{self.max_size} MB",
+            rotation=effective_rotation,
             retention=self._archive_retention(main_log_path),
             compression=self.compression,
+            async_compression=effective_async_compression,
+            watch=self.watch,
             encoding='utf-8',
             delay=delay,
             enqueue=self.enqueue,
@@ -1502,12 +1694,24 @@ class YydsLogger:
         设置统一的异常处理函数，将未处理的异常记录到日志。
         """
         self._ensure_open()
-        from .lifecycle import setup_exception_handler
+        from .lifecycle import (
+            restore_exception_handler,
+            restore_exception_hook_state,
+            setup_exception_handler,
+        )
+        self._restore_exception_fn = restore_exception_handler
+        self._finalizer_state["restore_exception_state_fn"] = restore_exception_hook_state
         return setup_exception_handler(self)
 
     def _restore_exception_handler(self) -> None:
-        from .lifecycle import restore_exception_handler
-        return restore_exception_handler(self)
+        if self._exception_hook is None and self._threading_exception_hook is None:
+            return
+        restore_fn: Any = self._restore_exception_fn
+        if restore_fn is None:
+            from .lifecycle import restore_exception_handler
+
+            restore_fn = restore_exception_handler
+        return restore_fn(self)
 
     def _uncollected_active_handlers(self):
         return [
@@ -1678,25 +1882,53 @@ class YydsLogger:
             clear_existing: 是否清空目标 logger 既有的 handler。
         """
         self._ensure_open()
-        from .stdlib_bridge import capture_std_logging
+        from .stdlib_bridge import (
+            capture_std_logging,
+            restore_std_logging,
+            restore_std_logging_state,
+        )
+        self._restore_std_logging_fn = restore_std_logging
+        self._finalizer_state["restore_std_state_fn"] = restore_std_logging_state
         return capture_std_logging(self, level=level, names=names,
                                    clear_existing=clear_existing)
 
     def _restore_std_logging(self) -> None:
         """恢复被 capture_std_logging 修改的标准库 logging 状态"""
-        from .stdlib_bridge import restore_std_logging
-        return restore_std_logging(self)
+        if self._std_logging_state is None:
+            return
+        restore_fn: Any = self._restore_std_logging_fn
+        if restore_fn is None:
+            from .stdlib_bridge import restore_std_logging
+
+            restore_fn = restore_std_logging
+        return restore_fn(self)
 
     def setup_signal_handlers(self) -> None:
         """注册 SIGTERM/SIGINT，退出前调用 cleanup 排空 enqueue 队列，避免容器停服丢日志。"""
         self._ensure_open()
-        from .lifecycle import setup_signal_handlers
+        from .lifecycle import (
+            restore_signal_handler_state,
+            restore_signal_handlers,
+            setup_signal_handlers,
+        )
+        self._restore_signal_fn = restore_signal_handlers
+        self._finalizer_state["restore_signal_state_fn"] = restore_signal_handler_state
         return setup_signal_handlers(self)
 
     def _restore_signal_handlers(self) -> None:
         """恢复被 setup_signal_handlers 替换的信号处理函数"""
-        from .lifecycle import restore_signal_handlers
-        return restore_signal_handlers(self)
+        if (
+            not self._signal_handlers
+            and not self._prev_signal_handlers
+            and self._signal_cleanup_thread is None
+        ):
+            return
+        restore_fn: Any = self._restore_signal_fn
+        if restore_fn is None:
+            from .lifecycle import restore_signal_handlers
+
+            restore_fn = restore_signal_handlers
+        return restore_fn(self)
 
     def bind(self, **kwargs: Any) -> Any:
         """绑定结构化上下文字段（如 trace_id/span_id/user_id），返回带上下文的 logger。
@@ -2115,16 +2347,48 @@ class YydsLogger:
             raise outcome["error"]
         return outcome.get("result")
 
-    async def _flush_async_internal(self, deadline: Optional[float]) -> None:
+    def _complete_alive_handlers(self, timeout: Optional[float] = None) -> Any:
+        """Complete live enqueued handlers and collect async sink tasks during shutdown."""
+        tasks: List[Any] = []
+        deadline = None if timeout is None else monotonic() + max(0.0, float(timeout))
+        core = self.logger._core
+        with core.lock:
+            handlers = core.handlers.copy()
+            for handler in handlers.values():
+                if not getattr(handler, "_enqueue", False) or getattr(handler, "writer_alive", False):
+                    if deadline is None:
+                        handler.complete_queue()
+                    else:
+                        handler.complete_queue(timeout=max(0.0, deadline - monotonic()))
+                tasks.extend(handler.tasks_to_complete())
+
+        class _ShutdownCompleter:
+            _tasks = tasks
+
+            def __await__(self):
+                for task in tasks:
+                    yield from task.__await__()
+
+        return _ShutdownCompleter()
+
+    async def _flush_async_internal(
+        self,
+        deadline: Optional[float],
+        *,
+        skip_dead_writers: bool = False,
+    ) -> None:
         remaining = self._remaining_timeout(deadline)
+        complete_fn = (
+            self._complete_alive_handlers if skip_dead_writers else self.logger.complete
+        )
         if self._has_enqueued_handlers():
             completer = await self._run_in_worker(
-                self.logger.complete,
+                complete_fn,
                 remaining,
                 deadline=deadline,
             )
         else:
-            completer = self.logger.complete(timeout=remaining)
+            completer = complete_fn(timeout=remaining)
         remaining = self._remaining_timeout(deadline)
         if remaining is None:
             await completer
@@ -2176,7 +2440,7 @@ class YydsLogger:
                     True,
                     deadline=deadline,
                 )
-            await self._flush_async_internal(deadline)
+            await self._flush_async_internal(deadline, skip_dead_writers=True)
             if self._handler_ids or getattr(self.logger._core, "handlers", None):
                 await self._run_in_worker(
                     self._remove_all_handlers_sync,

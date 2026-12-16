@@ -139,15 +139,21 @@ asyncio.run(main())
 ```python
 logger = YydsLogger(
     file_name="app",
-    log_dir="logs",
-    # env="prod",          # 默认即为 "prod"，生产关闭诊断回溯，使用异步文件写入
-    serialize=True,        # 文件输出 JSON，便于日志平台采集
+    log_dir="logs",           # 支持 str / PathLike，初始化时自动锚定为绝对路径，不受后续 os.chdir 影响
+    # env="prod",             # 默认即为 "prod"，生产关闭诊断回溯，使用异步文件写入
+    serialize=True,           # 文件输出 JSON，便于日志平台采集
+    console_level="OFF",      # 可选：生产仅写文件，关闭控制台输出（也支持 False；无 stdout 环境会自动跳过）
+    rotation="00:00",         # 可选：自定义轮转策略（时间/间隔/大小/函数）；不传则按 max_size MB 轮转
+    watch=True,               # 可选：兼容外部 logrotate（自动检测文件被删除、重建或 copytruncate 截断）
+    async_compression=True,   # 可选：轮转后异步后台压缩与清理（enqueue=True 时默认开启）
+    defer_format=True,        # 可选：将格式化与 JSON 序列化移至 writer 线程，降低业务线程延迟
+    console_enqueue=False,    # 可选：容器 stdout 管道可能阻塞时可设为 True，避免控制台写入阻塞业务线程
 )
 ```
 
 ### 多进程配置
 
-多进程部署必须使用 `process_isolation=True`，让不同进程写入独立的 PID 日志文件，避免轮转和写入竞争；默认值为 `False`。对于 Gunicorn、uWSGI 等 pre-fork 模式，即使 logger 在 master 中创建，worker 也会在 fork 后自动重建自己的 sink 并使用 worker PID 文件名。使用 `spawn` 模式时请在子进程内创建 logger，不要将实例作为进程参数传递。
+多进程部署必须使用 `process_isolation=True`，让不同进程写入独立的 PID 日志文件，避免轮转和写入竞争；默认值为 `False`。对于 Gunicorn、uWSGI 等 pre-fork 模式，即使 logger 在 master 中创建，worker 也会在 fork 后自动重建自己的 sink 并使用 worker PID 文件名。使用 `spawn` 模式时请在子进程内创建 logger，不要将实例作为进程参数传递。在 `process_isolation=True` 模式下，启动和轮转清理时还会自动清理已退出历史 worker 遗留的过期归档和孤儿 `.pid<old_pid>.log` 文件，避免 worker 频繁重启导致磁盘持续增长。
 
 本地文件 sink 的 enqueue 队列可通过 `queue_size`、`overflow_policy`、`queue_timeout`、
 `queue_backend` 和 `shutdown_timeout` 配置。队列满时可选择阻塞或丢弃；默认 block 最多等待
@@ -163,11 +169,12 @@ record 快照并入队，实际格式化由 writer 执行；因此动态 format 
 只有确实依赖 multiprocessing 队列语义时才应显式选择 `"multiprocessing"`；不可 pickle 的结构化字段
 会被拒绝并计入 `dropped_messages` 与 `serialization_errors`，可通过 `get_queue_status()` 查看。
 
-运行中可读取队列深度、容量、利用率、writer 状态和各类丢弃原因：
+运行中可读取队列深度、容量、利用率、writer 状态、各类丢弃原因及 sink 写入/后台压缩错误计数：
 
 ```python
 status = logger.get_queue_status()
 print(status["depth"], status["utilization"], status["drop_reasons"])
+print(logger.get_sink_errors())  # {"total": ..., "by_handler": ...}
 ```
 
 需要切换格式、级别或队列策略时，可用 `reconfigure()` 原子替换本实例管理的 sinks；失败时旧配置会继续生效：
@@ -247,7 +254,7 @@ logger.setup_exception_handler()
 
 控制台、主文件可分别设级别（例如控制台只看 WARNING，文件留全量 DEBUG）：
 
-默认不设置 `console_level` 和 `file_level` 时，主文件与控制台不进行级别过滤。
+默认不设置 `console_level` 和 `file_level` 时，主文件与控制台不进行级别过滤。将 `console_level` 设为 `"OFF"` 或 `False` 可完全关闭控制台输出（无 stdout 环境如 Windows `pythonw` / 守护进程也会自动跳过挂载）。
 
 ```python
 logger = YydsLogger(
@@ -397,36 +404,40 @@ print(stats)
 ```python
 logger = YydsLogger(
     file_name="app",                    # 日志文件名
-    log_dir="logs",                     # 日志目录
-    max_size=10,                        # 单个日志文件最大大小（MB）
+    log_dir="logs",                     # 日志目录（支持 str / PathLike，锚定为绝对路径）
+    max_size=10,                        # 单个日志文件最大大小（MB），rotation=None 时生效
     retention="7 days",                 # 日志保留时间
     language="zh",                      # 日志语言（zh/en）
     custom_format=None,                 # 自定义日志格式
     compression="gz",                   # 日志压缩格式，默认 gzip
     enable_stats=False,                 # 是否启用统计
-    # —— 新增参数 ——
-    env="prod",                        # "dev"/"prod"
+    # —— 生产与高级参数 ——
+    env="prod",                         # "dev"/"prod"
     enqueue=None,                       # 显式覆盖 enqueue（异步文件写入）
     diagnose=None,                      # 显式覆盖 diagnose
     backtrace=None,                     # 显式覆盖 backtrace
     serialize=False,                    # 文件输出 JSON 结构化日志
     console_serialize=False,            # 控制台输出 JSON 结构化日志
-    console_level=None,                 # 控制台独立级别（默认不过滤）
+    console_level=None,                 # 控制台独立级别（默认不过滤；"OFF"/False 关闭控制台）
     file_level=None,                    # 主文件独立级别（默认不过滤）
     queue_size=10000,                   # 本地 enqueue 队列容量，None 表示无界
-    overflow_policy="block",           # 队列满时 block 或 drop
+    overflow_policy="block",            # 队列满时 block 或 drop
     queue_timeout=1.0,                  # block 模式最大等待时间；None 表示无限等待
-    queue_backend="auto",              # 默认解析为 thread
+    queue_backend="auto",               # 默认解析为 thread
     shutdown_timeout=30.0,              # 队列控制或 writer join 的单次等待上限
     defer_format=False,                 # 在线程队列 writer 侧执行格式化/序列化
     process_isolation=False,            # 多进程部署时必须改为 True
+    rotation=None,                      # 自定义轮转策略（如 "00:00"、"1 day"、"100 MB"、callable）
+    watch=False,                        # 检测外部文件删除/重命名/copytruncate 截断并自动重开
+    async_compression=None,             # 异步后台压缩与清理（None 时跟随 enqueue 自动启用）
+    console_enqueue=False,              # 控制台异步队列写入（防止阻塞的 stdout 拖慢业务线程）
 )
 ```
 
 ### 保留与压缩
 
 `retention` 只清理当前 sink 的轮转归档，不会删除正在写入的活动文件，也不会扫描另一类
-sink 的文件：
+sink 的文件（在 `process_isolation=True` 下还会自动清理已退出历史 PID 的过期归档与孤儿 `.pid<old_pid>.log`）：
 
 ```python
 # 默认：轮转归档为 .log.gz，保留策略作用于这些压缩归档
@@ -436,7 +447,7 @@ YydsLogger("app", retention="7 days", compression="gz")
 YydsLogger("app", retention="7 days", compression=None)
 ```
 
-保留清理由下一次日志轮转触发；如果一直没有新的轮转，过期归档会保留到下一次轮转时再清理。
+保留清理由下一次日志轮转触发；如果一直没有新的轮转，过期归档会保留到下一次轮转时再清理。当压缩失败（如磁盘满 `ENOSPC`）时，系统仍会先执行 `retention` 清理过期归档以帮助释放空间，并将错误记入 `get_sink_errors()`。当开启 `async_compression=True`（或 `enqueue=True` 且未显式关闭）时，大文件压缩与清理会在后台工作线程执行，避免阻塞日志写入线程，并在关闭时优雅排空。
 
 ### 自定义日志格式
 

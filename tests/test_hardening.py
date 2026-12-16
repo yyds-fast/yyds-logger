@@ -2569,3 +2569,568 @@ def test_exception_formatter_tuple_none_value_and_12h_parse_time(tmp_path):
     assert "valueless-tuple\nValueError\n" in content
     assert "NoneType: None" not in content
     assert "bad-assertion-check" in content
+
+
+def test_cleanup_during_interpreter_finalization_completes_without_deadlock_or_import_error(tmp_path):
+    code = f"""
+import sys
+from yyds_logger import YydsLogger
+
+flag_path = {str(tmp_path / "finalized.flag")!r}
+lg = YydsLogger(
+    "finalizing-cleanup",
+    log_dir={str(tmp_path)!r},
+    enqueue=False,
+    console_level="OFF",
+    compression=None,
+    shutdown_timeout=0.5,
+)
+lg.setup_exception_handler()
+lg.capture_std_logging(names=["finalizing.demo"], level="INFO")
+
+class TrackSink:
+    def write(self, msg):
+        pass
+    def stop(self, _open=open, _flag=flag_path, _is_fin=sys.is_finalizing):
+        with _open(_flag, "w", encoding="utf-8") as f:
+            f.write("stopped:" + str(_is_fin()))
+
+lg.logger.add(TrackSink(), enqueue=False)
+lg.info("before-finalizing")
+lg._finalizer.detach()
+
+class Holder:
+    def __del__(self):
+        lg.cleanup()
+
+holder = Holder()
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=True,
+    )
+    assert res.stderr == ""
+    flag_text = (tmp_path / "finalized.flag").read_text(encoding="utf-8")
+    assert flag_text.startswith("stopped:")
+    assert "before-finalizing" in (tmp_path / "finalizing-cleanup.log").read_text(encoding="utf-8")
+
+
+def test_process_isolation_retention_cleans_dead_pid_logs_and_preserves_live_pids(tmp_path):
+    dead_pid = 9999999
+    old_ts = time.time() - 3600
+
+    dead_orphan = tmp_path / f"svc.pid{dead_pid}.log"
+    dead_archive = tmp_path / f"svc.pid{dead_pid}.2020-01-01_00-00-00_000000.log.gz"
+    fresh_dead = tmp_path / f"svc.pid{dead_pid - 1}.log"
+    other_service = tmp_path / f"other.pid{dead_pid}.log"
+    current_active = tmp_path / f"svc.pid{os.getpid()}.log"
+
+    for p in (dead_orphan, dead_archive, other_service):
+        p.write_text("old-data", encoding="utf-8")
+        os.utime(p, (old_ts, old_ts))
+    fresh_dead.write_text("fresh-data", encoding="utf-8")
+
+    logger = YydsLogger(
+        "svc",
+        log_dir=str(tmp_path),
+        process_isolation=True,
+        retention="10 seconds",
+        compression="gz",
+        enqueue=False,
+        console_level="OFF",
+    )
+    try:
+        assert not dead_orphan.exists()
+        assert not dead_archive.exists()
+        assert fresh_dead.exists()
+        assert other_service.exists()
+        assert current_active.exists()
+    finally:
+        logger.cleanup()
+
+
+def test_reconfigure_same_path_does_not_invert_core_and_handler_locks(tmp_path, monkeypatch):
+    logger = YydsLogger(
+        "lock-order",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+    )
+    observed = []
+    orig_swap = logger._swap_managed_handlers
+
+    def checked_swap(old_ids, new_ids, new_handlers):
+        for handler in new_handlers.values():
+            if handler._queue_lock is not None:
+                observed.append(handler._queue_lock.locked())
+            observed.append(handler._lock.locked())
+        return orig_swap(old_ids, new_ids, new_handlers)
+
+    try:
+        monkeypatch.setattr(logger, "_swap_managed_handlers", checked_swap)
+        logger.info("before-reconf")
+        logger.reconfigure(file_level="DEBUG")
+        logger.debug("after-reconf")
+        logger.flush()
+    finally:
+        logger.cleanup()
+
+    assert observed and all(flag is False for flag in observed)
+    content = (tmp_path / "lock-order.log").read_text(encoding="utf-8")
+    assert "before-reconf" in content
+    assert "after-reconf" in content
+
+
+def test_stdout_none_does_not_crash_and_console_enqueue_works(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "stdout", None)
+    logger = YydsLogger(
+        "no-stdout",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        compression=None,
+    )
+    try:
+        assert len(logger._handler_ids) == 1
+        logger.info("works-without-stdout")
+    finally:
+        logger.cleanup()
+    assert "works-without-stdout" in (tmp_path / "no-stdout.log").read_text(encoding="utf-8")
+
+    fake_stdout = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", fake_stdout)
+    lg_async_console = YydsLogger(
+        "async-console",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_enqueue=True,
+        console_level="INFO",
+        compression=None,
+    )
+    try:
+        assert lg_async_console.config.console_enqueue is True
+        lg_async_console.info("queued-console-line")
+        lg_async_console.flush()
+    finally:
+        lg_async_console.cleanup()
+    assert "queued-console-line" in fake_stdout.getvalue()
+
+
+def test_async_compression_does_not_block_writer_and_completes_on_cleanup(tmp_path):
+    import gzip
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    logger = YydsLogger(
+        "async-gzip",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        async_compression=True,
+        compression="gz",
+        console_level="OFF",
+    )
+    try:
+        assert logger.config.async_compression is True
+        file_handler = next(
+            h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink)
+        )
+        file_handler._sink._size_limit = 80
+        orig_compress = file_handler._sink._compression_function
+        compress_started = threading.Event()
+
+        def slow_compress(path_in):
+            compress_started.set()
+            time.sleep(0.18)
+            return orig_compress(path_in)
+
+        file_handler._sink._compression_function = slow_compress
+
+        logger.info("first-large-entry-" + "A" * 70)
+        logger.flush()
+
+        t0 = time.monotonic()
+        logger.info("second-entry-triggers-rotation")
+        logger.flush()
+        flush_elapsed = time.monotonic() - t0
+        assert flush_elapsed < 0.12
+        assert compress_started.wait(timeout=1.0)
+    finally:
+        logger.cleanup()
+
+    gz_files = list(tmp_path.glob("async-gzip*.log.gz"))
+    assert len(gz_files) == 1
+    with gzip.open(gz_files[0], "rt", encoding="utf-8") as f:
+        assert "first-large-entry-" in f.read()
+    assert "second-entry-triggers-rotation" in (tmp_path / "async-gzip.log").read_text(encoding="utf-8")
+
+
+def test_watch_reopens_deleted_log_file_and_time_rotation_validation(tmp_path):
+    from datetime import timedelta
+
+    logger = YydsLogger(
+        "watch-rot",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        watch=True,
+        rotation="00:00",
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        assert logger.config.watch is True
+        assert logger.config.rotation == "00:00"
+        log_path = tmp_path / "watch-rot.log"
+        logger.info("before-unlink")
+        logger.flush()
+        assert "before-unlink" in log_path.read_text(encoding="utf-8")
+
+        log_path.unlink()
+        logger.info("after-unlink-recreated")
+        logger.flush()
+        assert log_path.exists()
+        assert "after-unlink-recreated" in log_path.read_text(encoding="utf-8")
+
+        logger.reconfigure(rotation=timedelta(hours=1))
+        assert logger.config.rotation == timedelta(hours=1)
+
+        with pytest.raises(ValueError):
+            logger.reconfigure(rotation=True)
+        with pytest.raises(ValueError):
+            logger.reconfigure(rotation=-10)
+        with pytest.raises(ValueError):
+            logger.reconfigure(rotation="not-a-valid-rotation")
+    finally:
+        logger.cleanup()
+
+
+def test_write_batch_failure_counts_all_records_and_error_interceptor_rate_limits(tmp_path):
+    from yyds_logger.yyds_loguru._error_interceptor import ErrorInterceptor
+
+    interceptor = ErrorInterceptor(True, 1, max_per_window=2, window_seconds=0.05)
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+        for i in range(10):
+            interceptor.print(None, exception=OSError(f"pipe-{i}"))
+        first_output = err_buf.getvalue()
+        assert first_output.count("--- Logging error in Loguru Handler #1 ---") == 2
+        time.sleep(0.06)
+        interceptor.print(None, exception=OSError("after-window"))
+        second_output = err_buf.getvalue()
+        assert "Suppressed 8 repeated logging errors" in second_output
+
+    class FailingBatchSink:
+        def write(self, msg):
+            raise OSError("single-fail")
+
+        def write_batch(self, msgs):
+            raise OSError("enospc-batch")
+
+        def stop(self):
+            pass
+
+        def tasks_to_complete(self):
+            return []
+
+    logger = YydsLogger(
+        "batch-err",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        from yyds_logger.yyds_loguru._handler import Handler, Message
+
+        file_handler = logger.logger._core.handlers[logger._handler_ids[-1]]
+        dummy_handler = Handler(
+            sink=FailingBatchSink(),
+            name="fail-batch",
+            levelno=0,
+            formatter=file_handler._formatter,
+            is_formatter_dynamic=False,
+            filter_=None,
+            colorize=False,
+            serialize=False,
+            defer_format=False,
+            enqueue=False,
+            queue_size=None,
+            overflow_policy="block",
+            queue_timeout=1.0,
+            queue_backend="thread",
+            shutdown_timeout=1.0,
+            multiprocessing_context=None,
+            error_interceptor=ErrorInterceptor(True, 99),
+            exception_formatter=file_handler._exception_formatter,
+            id_=99,
+            levels_ansi_codes=logger.logger._core.levels_ansi_codes,
+        )
+        msgs = []
+        for i in range(5):
+            m = Message(f"m-{i}\n")
+            m.record = {"message": f"m-{i}"}
+            msgs.append(m)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dummy_handler._flush_pending_writes(dummy_handler._lock, msgs)
+        assert dummy_handler.sink_errors == 5
+        assert msgs == []
+    finally:
+        logger.cleanup()
+
+
+def test_datetime_atomic_cache_under_multithreaded_second_boundary():
+    import datetime as dt
+    from yyds_logger.yyds_loguru._datetime import _default_datetime_formatter, aware_now
+
+    dt1 = dt.datetime(2026, 12, 16, 12, 0, 1, 999000)
+    dt2 = dt.datetime(2026, 12, 16, 12, 0, 2, 1000)
+    errors = []
+
+    def worker(sample, expected):
+        for _ in range(25000):
+            out = _default_datetime_formatter(sample)
+            if out != expected:
+                errors.append((expected, out))
+                break
+        _ = aware_now()
+
+    threads = [
+        threading.Thread(target=worker, args=(dt1, "2026-12-16 12:00:01.999")),
+        threading.Thread(target=worker, args=(dt2, "2026-12-16 12:00:02.001")),
+        threading.Thread(target=worker, args=(dt1, "2026-12-16 12:00:01.999")),
+        threading.Thread(target=worker, args=(dt2, "2026-12-16 12:00:02.001")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
+def test_string_rotation_rejects_non_positive_values_and_enospc_still_runs_retention(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    for bad_rot in ("0 MB", "-5 MB", "0 seconds", "-1 hour", "1e400 MB"):
+        with pytest.raises(ValueError):
+            YydsLogger(
+                "bad-rot",
+                log_dir=str(tmp_path),
+                rotation=bad_rot,
+                enqueue=False,
+                console_level="OFF",
+                compression=None,
+            )
+
+    logger = YydsLogger(
+        "enospc-heal",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        retention="1 second",
+        compression="gz",
+    )
+    try:
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        fh._sink._size_limit = 50
+        expired_gz = tmp_path / "enospc-heal.2020-01-01_00-00-00_000000.log.gz"
+        expired_gz.write_text("expired", encoding="utf-8")
+        os.utime(expired_gz, (time.time() - 3600, time.time() - 3600))
+
+        def fail_enospc(path_in):
+            raise OSError("No space left on device")
+
+        fh._sink._compression_function = fail_enospc
+        with contextlib.redirect_stderr(io.StringIO()):
+            logger.info("a" * 45)
+            logger.info("b" * 45)
+        assert not expired_gz.exists()
+        assert logger.get_sink_errors() >= 1
+    finally:
+        logger.cleanup()
+
+
+def test_dead_writer_fails_fast_on_flush_and_closes_cleanly_on_cleanup(tmp_path):
+    logger = YydsLogger(
+        "dead-writer-fast",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+        shutdown_timeout=2.0,
+    )
+    qh = logger._queue_handlers()[0]
+    qh._queue.put(None)
+    qh._thread.join(2.0)
+    assert not qh._thread.is_alive()
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="writer thread is not alive"):
+        logger.flush()
+    assert time.monotonic() - t0 < 0.2
+
+    t1 = time.monotonic()
+    logger.cleanup()
+    assert time.monotonic() - t1 < 0.2
+    assert logger._cleanup_state == "closed"
+
+
+def test_watch_copytruncate_syncs_file_size_and_utf8_size_rotation_never_creates_empty_archive(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    logger = YydsLogger(
+        "watch-copytrunc",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        watch=True,
+        rotation="200 B",
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        assert logger.is_level_enabled(["INFO"]) is False  # type: ignore[arg-type]
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        log_path = tmp_path / "watch-copytrunc.log"
+
+        # Single oversized UTF-8 message on empty file must not rotate a 0-byte archive.
+        logger.info("中文日志" * 40)
+        assert list(tmp_path.glob("watch-copytrunc.20*.log")) == []
+
+        # Simulate logrotate copytruncate (in-place truncation, same inode).
+        with open(log_path, "w", encoding="utf-8"):
+            pass
+        assert log_path.stat().st_size == 0
+
+        logger.info("tiny")
+        assert list(tmp_path.glob("watch-copytrunc.20*.log")) == []
+        assert fh._sink._file_size == log_path.stat().st_size
+    finally:
+        logger.cleanup()
+
+
+def test_aclose_closes_cleanly_when_writer_died_and_flush_async_fails_fast(tmp_path):
+    async def scenario():
+        logger = YydsLogger(
+            "aclose-dead-writer",
+            log_dir=str(tmp_path),
+            enqueue=True,
+            console_level="OFF",
+            compression=None,
+            shutdown_timeout=2.0,
+        )
+        qh = logger._queue_handlers()[0]
+        qh._queue.put(None)
+        qh._thread.join(2.0)
+        assert not qh._thread.is_alive()
+
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="writer thread is not alive"):
+            await logger.flush_async()
+        assert time.monotonic() - t0 < 0.2
+
+        t1 = time.monotonic()
+        await logger.aclose()
+        assert time.monotonic() - t1 < 0.2
+        assert logger._cleanup_state == "closed"
+
+    asyncio.run(scenario())
+
+
+def test_stdlib_bridge_isolates_bad_format_filters_empty_exc_and_preserves_stack_info(tmp_path):
+    logger = YydsLogger(
+        "stdlib-edge-cases",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    svc_name = f"stdlib.edge.{id(tmp_path)}"
+    std_logger = logging.getLogger(svc_name)
+    try:
+        logger.capture_std_logging(names=[svc_name], level="DEBUG")
+        with contextlib.redirect_stderr(io.StringIO()):
+            # Must not raise TypeError into the calling application.
+            std_logger.info("bad %s %s", 1)
+        std_logger.error("outside-except", exc_info=(None, None, None))
+        std_logger.info("with-stack", stack_info=True)
+    finally:
+        logger.cleanup()
+
+    content = (tmp_path / "stdlib-edge-cases.log").read_text(encoding="utf-8")
+    assert "outside-except" in content
+    assert "NoneType: None" not in content
+    assert "with-stack" in content
+    assert "Stack (most recent call last):" in content
+
+
+def test_health_checker_rejects_bool_nan_and_inf_thresholds():
+    for bad_kwargs in (
+        {"disk_warning_percent": True},
+        {"disk_critical_percent": True},
+        {"disk_warning_percent": float("nan")},
+        {"disk_critical_percent": float("inf")},
+        {"memory_warning_mb": True},
+        {"memory_warning_mb": float("nan")},
+        {"memory_warning_mb": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            LogHealthChecker(**bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_relative_log_dir_and_pathlike_stay_anchored_across_os_chdir(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    dir1 = tmp_path / "dir1"
+    dir2 = tmp_path / "dir2"
+    dir1.mkdir()
+    dir2.mkdir()
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(dir1)
+        logger = YydsLogger(
+            "rel-anchored",
+            log_dir="logs",
+            enqueue=False,
+            console_level="OFF",
+            compression=None,
+        )
+        try:
+            fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+            fh._sink._size_limit = 60
+            logger.info("first-" + "a" * 50)
+
+            os.chdir(dir2)
+            health = logger.get_health()
+            assert health["status"] == "healthy", health
+            logger.info("second-after-chdir-" + "b" * 50)
+            assert not (dir2 / "logs").exists()
+            assert list((dir1 / "logs").glob("rel-anchored.20*.log"))
+            assert "second-after-chdir-" in (dir1 / "logs" / "rel-anchored.log").read_text(encoding="utf-8")
+
+            logger.reconfigure(log_dir=dir2)
+            logger.info("reconfigured-via-path")
+            assert "reconfigured-via-path" in (dir2 / "rel-anchored.log").read_text(encoding="utf-8")
+        finally:
+            logger.cleanup()
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_builtin_retention_ignores_concurrently_deleted_files(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import Retention
+
+    missing = str(tmp_path / "already-deleted.log")
+    old1 = tmp_path / "old1.log"
+    old2 = tmp_path / "old2.log"
+    old1.write_text("1", encoding="utf-8")
+    old2.write_text("2", encoding="utf-8")
+    old_ts = time.time() - 3600
+    os.utime(old1, (old_ts, old_ts))
+    os.utime(old2, (old_ts + 10, old_ts + 10))
+
+    Retention.retention_count([missing, str(old1), str(old2)], 1)
+    assert not old1.exists()
+    assert old2.exists()
+
+    Retention.retention_age([missing, str(old2)], 60)
+    assert not old2.exists()

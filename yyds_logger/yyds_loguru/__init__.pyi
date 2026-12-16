@@ -164,6 +164,7 @@ class FileHandlerConfig(TypedDict, total=False):
     rotation: Optional[Union[str, int, time, timedelta, RotationFunction]]
     retention: Optional[Union[str, int, timedelta, RetentionFunction]]
     compression: Optional[Union[str, CompressionFunction]]
+    async_compression: bool
     delay: bool
     watch: bool
     mode: str
@@ -272,9 +273,10 @@ class Logger:
         shutdown_timeout: Optional[float] = ...,
         context: Optional[Union[str, BaseContext]] = ...,
         catch: bool = ...,
-        rotation: Optional[Union[str, int, time, timedelta, RotationFunction]] = ...,
+        rotation: Optional[Union[str, int, float, time, timedelta, RotationFunction]] = ...,
         retention: Optional[Union[str, int, timedelta, RetentionFunction]] = ...,
         compression: Optional[Union[str, CompressionFunction]] = ...,
+        async_compression: bool = ...,
         delay: bool = ...,
         watch: bool = ...,
         mode: str = ...,
