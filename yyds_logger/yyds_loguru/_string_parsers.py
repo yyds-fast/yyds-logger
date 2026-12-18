@@ -131,29 +131,35 @@ def parse_day(day):
 
 def parse_time(time):
     time = time.strip()
-    reg = re.compile(r"^[\d\.\:]+\s*(?:[ap]m)?$", flags=re.I)
+    reg = re.compile(r"^([\d\.\:]+)\s*([ap]m)?$", flags=re.I)
 
-    if not reg.match(time):
+    match = reg.match(time)
+    if not match:
         return None
 
+    time_part, meridiem = match.groups()
     formats = [
         "%H",
         "%H:%M",
         "%H:%M:%S",
         "%H:%M:%S.%f",
-        "%I %p",
-        "%I:%M %p",
-        "%I:%M:%S %p",
-        "%I:%M:%S.%f %p",
     ]
 
     for format_ in formats:
         try:
-            dt = datetime.datetime.strptime(time, format_)
+            dt = datetime.datetime.strptime(time_part, format_)
         except ValueError:
             pass
         else:
-            return dt.time()
+            if meridiem is None:
+                return dt.time()
+            # Parse 12-hour AM/PM explicitly without relying on LC_TIME locale names.
+            if not 1 <= dt.hour <= 12:
+                raise ValueError("Unrecognized format while parsing time: '%s'" % time)
+            hour = dt.hour % 12
+            if meridiem.lower() == "pm":
+                hour += 12
+            return dt.time().replace(hour=hour)
 
     raise ValueError("Unrecognized format while parsing time: '%s'" % time)
 

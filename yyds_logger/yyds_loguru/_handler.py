@@ -1,5 +1,5 @@
 import collections
-import functools
+import errno
 import json
 import math
 import multiprocessing
@@ -7,13 +7,14 @@ import os
 import queue
 import sys
 import threading
+import weakref
 from contextlib import contextmanager
 from multiprocessing.reduction import ForkingPickler
 from threading import Thread
 from time import monotonic
 
 from ._colorizer import Colorizer
-from ._locks_machinery import create_handler_lock
+from ._locks_machinery import create_handler_lock, create_leaf_lock
 from ._recattrs import RecordException
 
 _FLUSH_MARKER = "__loguru_flush__"
@@ -40,6 +41,7 @@ class _ThreadQueue:
         self._not_empty = threading.Condition(self._mutex)
         self._not_full = threading.Condition(self._mutex)
         self._stopped = False
+        self._writer_dead = False
 
     def qsize(self):
         with self._mutex:
@@ -64,6 +66,8 @@ class _ThreadQueue:
                     while len(self._deque) >= self._maxsize:
                         if self._stopped:
                             return False
+                        if self._writer_dead:
+                            raise queue.Full
                         self._not_full.wait()
                     if self._stopped:
                         return False
@@ -74,6 +78,8 @@ class _ThreadQueue:
                     while len(self._deque) >= self._maxsize:
                         if self._stopped:
                             return False
+                        if self._writer_dead:
+                            raise queue.Full
                         remaining = endtime - monotonic()
                         if remaining <= 0.0:
                             raise queue.Full
@@ -88,16 +94,22 @@ class _ThreadQueue:
     def put(self, item, block=True, timeout=None):
         """Enqueue a control marker (permitted after stop)."""
         with self._mutex:
+            if self._writer_dead:
+                raise RuntimeError("Queue writer thread is not alive")
             if self._maxsize > 0:
                 if not block:
                     if len(self._deque) >= self._maxsize:
                         raise queue.Full
                 elif timeout is None:
                     while len(self._deque) >= self._maxsize:
+                        if self._writer_dead:
+                            raise RuntimeError("Queue writer thread is not alive")
                         self._not_full.wait()
                 else:
                     endtime = monotonic() + timeout
                     while len(self._deque) >= self._maxsize:
+                        if self._writer_dead:
+                            raise RuntimeError("Queue writer thread is not alive")
                         remaining = endtime - monotonic()
                         if remaining <= 0.0:
                             raise queue.Full
@@ -113,6 +125,12 @@ class _ThreadQueue:
         """Reject new log messages and wake blocked producers immediately."""
         with self._mutex:
             self._stopped = True
+            self._not_full.notify_all()
+
+    def mark_writer_dead(self):
+        """Wake any callers blocked on a full queue once the writer thread has exited."""
+        with self._mutex:
+            self._writer_dead = True
             self._not_full.notify_all()
 
     def get(self):
@@ -149,7 +167,19 @@ def prepare_stripped_format(format_):
 
 
 def memoize(function):
-    return functools.lru_cache(maxsize=64)(function)
+    cache = {}
+
+    def wrapper(*args):
+        cached = cache.get(args)
+        if cached is not None:
+            return cached
+        result = function(*args)
+        if len(cache) >= 64:
+            cache.clear()
+        cache[args] = result
+        return result
+
+    return wrapper
 
 
 def _safe_json_default(obj):
@@ -157,6 +187,49 @@ def _safe_json_default(obj):
         return str(obj)
     except Exception:
         return "<unprintable %s object>" % type(obj).__name__
+
+
+_JSON_ENCODER = json.JSONEncoder(
+    default=_safe_json_default,
+    ensure_ascii=False,
+    allow_nan=False,
+)
+
+
+def _sanitize_json_value(value, _seen=None, _depth=0):
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if _depth >= 64:
+        return _safe_json_default(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if _seen is None:
+            _seen = set()
+        obj_id = id(value)
+        if obj_id in _seen:
+            return "<circular %s>" % type(value).__name__
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                sanitized = {}
+                for key, item in value.items():
+                    if isinstance(key, str):
+                        skey = key
+                    elif key is None:
+                        skey = "null"
+                    elif isinstance(key, bool):
+                        skey = "true" if key else "false"
+                    elif isinstance(key, (int, float)):
+                        skey = str(key)
+                    else:
+                        skey = _safe_json_default(key)
+                    sanitized[skey] = _sanitize_json_value(item, _seen, _depth + 1)
+                return sanitized
+            return [_sanitize_json_value(item, _seen, _depth + 1) for item in value]
+        finally:
+            _seen.discard(obj_id)
+    return _safe_json_default(value)
 
 
 class Message(str):
@@ -276,7 +349,7 @@ class Handler:
             "block_timeout": 0,
             "serialization": 0,
         }
-        self._counter_lock = create_handler_lock()
+        self._counter_lock = create_leaf_lock()
         self._sink_errors = 0
         self._metrics_collected = False
         self._multiprocessing_context = multiprocessing_context
@@ -290,6 +363,7 @@ class Handler:
         self._memoize_dynamic_format = None
 
         self._stopped = False
+        self._writer_exited = False
         self._lock = create_handler_lock()
         self._lock_acquired = threading.local()
         self._queue = None
@@ -303,22 +377,22 @@ class Handler:
         self._queue_join_started = False
         self._queue_join_event = threading.Event()
         self._queue_join_error = None
-        self._queue_join_lock = create_handler_lock()
+        self._queue_join_lock = create_leaf_lock()
         self._queue_closed = False
         self._sink_stop_started = False
         self._sink_stop_event = threading.Event()
         self._sink_stop_error = None
-        self._sink_stop_lock = create_handler_lock()
+        self._sink_stop_lock = create_leaf_lock()
         self._last_error = None
-        self._flush_state_lock = create_handler_lock()
+        self._flush_state_lock = create_leaf_lock()
         self._flush_seq = 0
-        self._enqueue_state_lock = create_handler_lock()
+        self._enqueue_state_lock = create_leaf_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0
         self._cutover_gate = None
 
         if hasattr(self._sink, "_bg_error_callback"):
-            self._sink._bg_error_callback = self._on_sink_bg_error
+            self._sink._bg_error_callback = weakref.WeakMethod(self._on_sink_bg_error)
 
         if self._is_formatter_dynamic:
             if self._colorize:
@@ -455,7 +529,7 @@ class Handler:
 
         if preformatted_exception is not None:
             formatter_record["exception"] = preformatted_exception
-        elif not record["exception"]:
+        elif record["exception"] is None:
             formatter_record["exception"] = ""
         else:
             type_, value, tb = record["exception"]
@@ -524,24 +598,37 @@ class Handler:
             self._queue = _ThreadQueue(maxsize=self._queue_size or 0)
             self._confirmation_event = threading.Event()
             self._confirmation_lock = threading.Lock()
-            self._flush_state_lock = create_handler_lock()
+            self._flush_state_lock = create_leaf_lock()
             self._flush_seq = 0
+            self._writer_exited = False
             self._queue_stop_sent = False
             self._queue_close_called = False
             self._queue_join_started = False
             self._queue_join_event = threading.Event()
             self._queue_join_error = None
-            self._queue_join_lock = create_handler_lock()
+            self._queue_join_lock = create_leaf_lock()
             self._queue_closed = False
             self._sink_stop_started = False
             self._sink_stop_event = threading.Event()
             self._sink_stop_error = None
-            self._sink_stop_lock = create_handler_lock()
+            self._sink_stop_lock = create_leaf_lock()
             self._owner_process_pid = os.getpid()
             self._thread = Thread(
                 target=self._queued_writer, daemon=True, name="loguru-writer-%d" % self._id
             )
             self._thread.start()
+
+    def _discard_after_fork(self):
+        """Discard parent-owned sink/queue/thread state in a forked child without flushing parent FDs."""
+        self._stopped = True
+        self._writer_exited = True
+        sink = self._sink
+        self._sink = None
+        self._thread = None
+        self._queue = None
+        self._cutover_gate = None
+        if sink is not None and hasattr(sink, "_discard_after_fork"):
+            sink._discard_after_fork()
 
     def _on_sink_bg_error(self, exc):
         with self._counter_lock:
@@ -677,7 +764,11 @@ class Handler:
             writer = self._thread
             if not self._queue_stop_sent:
                 if writer is not None and writer.is_alive():
-                    self._put_control(None, timeout=self._remaining(deadline))
+                    try:
+                        self._put_control(None, timeout=self._remaining(deadline))
+                    except RuntimeError:
+                        if not self._writer_exited:
+                            raise
                 self._queue_stop_sent = True
 
         if writer is not None:
@@ -685,15 +776,18 @@ class Handler:
             self._close_queue(self._remaining(deadline))
 
         self._stop_sink(self._remaining(deadline))
+        if hasattr(self._sink, "_bg_error_callback"):
+            self._sink._bg_error_callback = None
 
     def complete_queue(self, timeout=_DEFAULT_TIMEOUT):
         if not self._enqueue:
             return
         if self._queue_backend == "thread" and self._owner_process_pid != os.getpid():
             return
-        if self._owner_process_pid == os.getpid():
+        is_local_owner = self._owner_process_pid == os.getpid()
+        if is_local_owner:
             writer = self._thread
-            if writer is None or not writer.is_alive():
+            if self._writer_exited or writer is None or not writer.is_alive():
                 if self._stopped:
                     return
                 raise RuntimeError(
@@ -720,13 +814,35 @@ class Handler:
                     "Timed out while controlling Loguru handler #%d" % self._id
                 )
             with self._flush_state_lock:
+                if is_local_owner:
+                    writer = self._thread
+                    if self._writer_exited or writer is None or not writer.is_alive():
+                        if self._stopped:
+                            return
+                        raise RuntimeError(
+                            "Loguru handler #%d writer thread is not alive" % self._id
+                        )
                 self._flush_seq += 1
                 seq = self._flush_seq
                 self._confirmation_event.clear()
-            self._put_control((_FLUSH_MARKER, seq), timeout=self._remaining(deadline))
+            try:
+                self._put_control((_FLUSH_MARKER, seq), timeout=self._remaining(deadline))
+            except RuntimeError:
+                if self._stopped:
+                    return
+                raise RuntimeError(
+                    "Loguru handler #%d writer thread is not alive" % self._id
+                ) from None
             confirmed = self._confirmation_event.wait(timeout=self._remaining(deadline))
             with self._flush_state_lock:
+                writer_exited = self._writer_exited
                 self._confirmation_event.clear()
+            if is_local_owner and writer_exited:
+                if self._stopped:
+                    return
+                raise RuntimeError(
+                    "Loguru handler #%d writer thread is not alive" % self._id
+                )
             if not confirmed:
                 raise TimeoutError(
                     "Timed out while flushing Loguru handler #%d" % self._id
@@ -899,6 +1015,8 @@ class Handler:
     def queue_depth(self):
         if not self._enqueue or self._queue is None:
             return 0
+        if self._queue_backend == "thread" and self._owner_process_pid != os.getpid():
+            return 0
         try:
             return max(0, int(self._queue.qsize()))
         except (NotImplementedError, OSError, ValueError):
@@ -967,7 +1085,10 @@ class Handler:
             },
         }
 
-        return json.dumps(serializable, default=_safe_json_default, ensure_ascii=False) + "\n"
+        try:
+            return _JSON_ENCODER.encode(serializable) + "\n"
+        except (TypeError, ValueError):
+            return _JSON_ENCODER.encode(_sanitize_json_value(serializable)) + "\n"
 
     def _flush_pending_writes(self, lock, pending_writes):
         if not pending_writes:
@@ -1032,70 +1153,93 @@ class Handler:
         lock = self._queue_lock
         pending_writes = []
 
-        while True:
-            try:
-                batch = drain_batch() if drain_batch is not None else [queue_obj.get()]
-            except Exception:
-                self._flush_pending_writes(lock, pending_writes)
-                with lock:
-                    self._error_interceptor.print(None)
-                continue
-
-            for message in batch:
-                if (
-                    isinstance(message, tuple)
-                    and len(message) == 2
-                    and message[0] == _PICKLED_MARKER
-                ):
-                    try:
-                        message = ForkingPickler.loads(message[1])
-                    except Exception as exc:
-                        self._record_drop("serialization")
-                        self._last_error = exc
-                        self._flush_pending_writes(lock, pending_writes)
+        try:
+            while True:
+                try:
+                    batch = drain_batch() if drain_batch is not None else [queue_obj.get()]
+                except (EOFError, ValueError, OSError) as exc:
+                    self._last_error = exc
+                    self._flush_pending_writes(lock, pending_writes)
+                    if not self._stopped:
                         with lock:
                             self._error_interceptor.print(None, exception=exc)
-                        continue
-
-                if message is None:
+                    if (
+                        isinstance(exc, (EOFError, ValueError, BrokenPipeError))
+                        or self._stopped
+                        or getattr(exc, "errno", None) in (errno.EBADF, errno.EPIPE, errno.EINVAL)
+                    ):
+                        return
+                    continue
+                except Exception as exc:
+                    self._last_error = exc
                     self._flush_pending_writes(lock, pending_writes)
-                    return
-
-                if message is True:
-                    self._flush_pending_writes(lock, pending_writes)
-                    self._ack_flush(None)
+                    with lock:
+                        self._error_interceptor.print(None, exception=exc)
                     continue
 
-                if (
-                    isinstance(message, tuple)
-                    and len(message) == 2
-                    and message[0] == _FLUSH_MARKER
-                ):
-                    self._flush_pending_writes(lock, pending_writes)
-                    self._ack_flush(message[1])
-                    continue
+                for message in batch:
+                    if (
+                        isinstance(message, tuple)
+                        and len(message) == 2
+                        and message[0] == _PICKLED_MARKER
+                    ):
+                        try:
+                            message = ForkingPickler.loads(message[1])
+                        except Exception as exc:
+                            self._record_drop("serialization")
+                            self._last_error = exc
+                            self._flush_pending_writes(lock, pending_writes)
+                            with lock:
+                                self._error_interceptor.print(None, exception=exc)
+                            continue
 
-                if isinstance(message, DeferredMessage):
-                    record = message.record
-                    try:
-                        message = self._format_message(
-                            record,
-                            message.level_id,
-                            message.from_decorator,
-                            message.is_raw,
-                            message.colored_message,
-                            message.preformatted_exception,
-                        )
-                    except Exception as exc:
-                        self._record_drop("serialization")
-                        self._last_error = exc
-                        with lock:
-                            self._error_interceptor.print(record, exception=exc)
+                    if message is None:
+                        self._flush_pending_writes(lock, pending_writes)
+                        return
+
+                    if message is True:
+                        self._flush_pending_writes(lock, pending_writes)
+                        self._ack_flush(None)
                         continue
 
-                pending_writes.append(message)
+                    if (
+                        isinstance(message, tuple)
+                        and len(message) == 2
+                        and message[0] == _FLUSH_MARKER
+                    ):
+                        self._flush_pending_writes(lock, pending_writes)
+                        self._ack_flush(message[1])
+                        continue
 
-            self._flush_pending_writes(lock, pending_writes)
+                    if isinstance(message, DeferredMessage):
+                        record = message.record
+                        try:
+                            message = self._format_message(
+                                record,
+                                message.level_id,
+                                message.from_decorator,
+                                message.is_raw,
+                                message.colored_message,
+                                message.preformatted_exception,
+                            )
+                        except Exception as exc:
+                            self._record_drop("serialization")
+                            self._last_error = exc
+                            with lock:
+                                self._error_interceptor.print(record, exception=exc)
+                            continue
+
+                    pending_writes.append(message)
+
+                self._flush_pending_writes(lock, pending_writes)
+        finally:
+            mark_dead = getattr(queue_obj, "mark_writer_dead", None)
+            if callable(mark_dead):
+                mark_dead()
+            with self._flush_state_lock:
+                self._writer_exited = True
+                if self._confirmation_event is not None:
+                    self._confirmation_event.set()
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -1107,6 +1251,7 @@ class Handler:
         state["_enqueue_drained_cond"] = None
         state["_active_enqueues"] = 0
         state["_cutover_gate"] = None
+        state["_writer_exited"] = False
         state["_memoize_dynamic_format"] = None
         # These are process-local coordination primitives and cannot be
         # pickled (notably when a logger is sent through a spawn context).
@@ -1130,19 +1275,20 @@ class Handler:
         self.__dict__.update(state)
         self._lock = create_handler_lock()
         self._lock_acquired = threading.local()
-        self._counter_lock = create_handler_lock()
-        self._flush_state_lock = create_handler_lock()
-        self._enqueue_state_lock = create_handler_lock()
+        self._counter_lock = create_leaf_lock()
+        self._flush_state_lock = create_leaf_lock()
+        self._enqueue_state_lock = create_leaf_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0
         self._cutover_gate = None
+        self._writer_exited = False
 
         if hasattr(self._sink, "_bg_error_callback"):
-            self._sink._bg_error_callback = self._on_sink_bg_error
+            self._sink._bg_error_callback = weakref.WeakMethod(self._on_sink_bg_error)
         self._queue_join_event = threading.Event()
-        self._queue_join_lock = create_handler_lock()
+        self._queue_join_lock = create_leaf_lock()
         self._sink_stop_event = threading.Event()
-        self._sink_stop_lock = create_handler_lock()
+        self._sink_stop_lock = create_leaf_lock()
         if self._enqueue:
             self._queue_lock = create_handler_lock()
         if self._is_formatter_dynamic:

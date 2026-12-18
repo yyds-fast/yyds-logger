@@ -395,6 +395,7 @@ class YydsLogger:
         self._level_no_cache: Dict[str, int] = {}
         self.enable_stats = enable_stats
         self._stats_ready = False
+        self._stats_active = False
         self._handler_ids: List[int] = []
         self._failed_handler_stops: List[Any] = []
         self._dropped_messages_total = 0
@@ -478,6 +479,7 @@ class YydsLogger:
         }
         self._stats_start_time = datetime.now()
         self._stats_ready = True
+        self._stats_active = bool(self.enable_stats)
         # 使用 weakref.finalize 确保进程退出与 GC 时自动清理队列与句柄，同时避免 atexit 强引用泄漏
         self._finalizer_state: Dict[str, Any] = {
             "raw_logger": self._raw_logger,
@@ -591,6 +593,7 @@ class YydsLogger:
         self._config_lock = threading.RLock()
         self._stats_lock = threading.Lock()
         self._stats_ready = False
+        self._stats_active = False
         self._stats = {
             "total": 0,
             "error": 0,
@@ -601,6 +604,7 @@ class YydsLogger:
         self._stats_start_time = datetime.now()
         self._process_file_name = f"{self.file_name}.pid{os.getpid()}"
         self._handler_ids = []
+        inherited_failed = list(self._failed_handler_stops)
         self._failed_handler_stops = []
         self._dropped_messages_total = 0
         self._serialization_errors_total = 0
@@ -639,15 +643,25 @@ class YydsLogger:
             except Exception as exc:
                 self._signal_cleanup_error = exc
 
-        # Do not remove inherited handlers: their queue writers belong to the
-        # parent process.  Resetting the Core's handler map in place preserves
-        # custom levels and pre-fork bound/contextualized logger handles while
-        # leaving no parent-owned queue or file descriptor active in the child.
+        # Do not stop inherited handlers: their queue writers belong to the
+        # parent process.  Instead, discard their inherited FDs safely (without
+        # flushing parent stdio buffers) and reset the Core's handler map in
+        # place, preserving custom levels and pre-fork bound/contextualized
+        # handles while leaving zero leaked parent FDs in the child.
         core = self._raw_logger._core
+        inherited_handlers = list(core.handlers.values())
+        inherited_handlers.extend(inherited_failed)
         core.handlers = {}
         core.handlers_count = 0
         core.min_level = float("inf")
         core.thread_locals = threading.local()
+        for inherited in inherited_handlers:
+            discard = getattr(inherited, "_discard_after_fork", None)
+            if callable(discard):
+                try:
+                    discard()
+                except Exception:
+                    pass
         self._logger_d1 = self.logger.opt(depth=1)
         self._logger_d2 = self.logger.opt(depth=2)
         self._finalizer_state["raw_logger"] = self._raw_logger
@@ -664,11 +678,14 @@ class YydsLogger:
             self._cleanup_error = exc
         finally:
             self._stats_ready = True
+            self._stats_active = bool(self.enable_stats)
 
     def _patch_record(self, record: "Record") -> None:
         """Inject request context and collect stats for every logger entry point."""
-        record["extra"].setdefault("request_id", self.request_id_var.get() or "-")
-        if self._stats_ready and self.enable_stats:
+        extra = record["extra"]
+        if "request_id" not in extra:
+            extra["request_id"] = self.request_id_var.get() or "-"
+        if self._stats_active:
             self._update_stats(record["level"].name, record["level"].no, _prechecked=True)
 
     def _claim_global_resource(self, resource: str) -> None:
@@ -787,6 +804,8 @@ class YydsLogger:
 
             for name, value in normalized.items():
                 setattr(self, name, value)
+            if "enable_stats" in normalized:
+                self._stats_active = bool(self._stats_ready and self.enable_stats)
             if "process_isolation" in normalized:
                 self._process_file_name = candidate["_process_file_name"]
             if "language" in normalized:
@@ -800,6 +819,7 @@ class YydsLogger:
     def _restore_config(self, snapshot: Dict[str, Any]) -> None:
         for name, value in snapshot.items():
             setattr(self, name, value)
+        self._stats_active = bool(self._stats_ready and self.enable_stats)
         self._refresh_sink_level_nos()
         self._sync_process_isolation_registration()
         self._finalizer_state["shutdown_timeout"] = self.shutdown_timeout
@@ -1008,11 +1028,9 @@ class YydsLogger:
         # cleanup can retry this phase without taking a fallback path or
         # counting the same dropped records twice.
         self._handler_ids.clear()
-        for handler in active_handlers.values():
-            self._collect_handler_metrics(handler)
 
         first_error = None
-        for handler_id in active_handlers:
+        for handler_id, handler in active_handlers.items():
             try:
                 remaining = self._remaining_timeout(deadline)
                 if deadline is None:
@@ -1020,12 +1038,14 @@ class YydsLogger:
                 else:
                     self.logger.remove(handler_id, timeout=remaining)
             except Exception as exc:
-                handler = active_handlers.get(handler_id)
-                if handler is not None and handler not in self._failed_handler_stops:
+                if handler not in self._failed_handler_stops:
                     self._failed_handler_stops.append(handler)
                 if first_error is None:
                     first_error = exc
-                continue
+            finally:
+                # Collect metrics AFTER stop() so errors raised while draining
+                # the queue or background compression are never lost.
+                self._collect_handler_metrics(handler)
 
         if need_mp_gc:
             # 强制垃圾回收，确保 multiprocessing.SimpleQueue 及其底层信号灯被释放
@@ -1045,10 +1065,8 @@ class YydsLogger:
             getattr(handler, "_id", None): handler
             for handler in getattr(self.logger._core, "handlers", {}).values()
         }
-        for handler in remaining.values():
-            self._collect_handler_metrics(handler)
         first_error = None
-        for handler_id in remaining:
+        for handler_id, handler in remaining.items():
             try:
                 remaining_timeout = self._remaining_timeout(deadline)
                 if deadline is None:
@@ -1056,25 +1074,46 @@ class YydsLogger:
                 else:
                     self.logger.remove(handler_id, timeout=remaining_timeout)
             except Exception as exc:
-                handler = remaining.get(handler_id)
-                if handler is not None and handler not in self._failed_handler_stops:
+                if handler not in self._failed_handler_stops:
                     self._failed_handler_stops.append(handler)
                 if first_error is None:
                     first_error = exc
+            finally:
+                self._collect_handler_metrics(handler)
         if strict and first_error is not None:
             raise RuntimeError("Failed to remove one or more unmanaged logger handlers") from first_error
 
     def _collect_handler_metrics(self, handler) -> None:
-        if getattr(handler, "_metrics_collected", False):
-            return
-        handler._metrics_collected = True
-        self._dropped_messages_total += int(getattr(handler, "dropped_messages", 0))
-        self._serialization_errors_total += int(
-            getattr(handler, "serialization_errors", 0)
-        )
-        self._sink_errors_total += int(getattr(handler, "sink_errors", 0))
-        for reason, count in getattr(handler, "drop_reasons", {}).items():
-            self._drop_reasons_total[reason] = self._drop_reasons_total.get(reason, 0) + int(count)
+        dropped = int(getattr(handler, "dropped_messages", 0))
+        ser_err = int(getattr(handler, "serialization_errors", 0))
+        sink_err = int(getattr(handler, "sink_errors", 0))
+        drop_reasons = dict(getattr(handler, "drop_reasons", {}))
+
+        prev_dropped = int(getattr(handler, "_collected_dropped", 0))
+        prev_ser = int(getattr(handler, "_collected_serialization", 0))
+        prev_sink = int(getattr(handler, "_collected_sink_errors", 0))
+        prev_reasons = getattr(handler, "_collected_drop_reasons", None)
+        if prev_reasons is None:
+            prev_reasons = {}
+
+        if dropped > prev_dropped:
+            self._dropped_messages_total += dropped - prev_dropped
+            handler._collected_dropped = dropped
+        if ser_err > prev_ser:
+            self._serialization_errors_total += ser_err - prev_ser
+            handler._collected_serialization = ser_err
+        if sink_err > prev_sink:
+            self._sink_errors_total += sink_err - prev_sink
+            handler._collected_sink_errors = sink_err
+        for reason, count in drop_reasons.items():
+            c = int(count)
+            prev_c = int(prev_reasons.get(reason, 0))
+            if c > prev_c:
+                self._drop_reasons_total[reason] = self._drop_reasons_total.get(reason, 0) + (
+                    c - prev_c
+                )
+                prev_reasons[reason] = c
+        handler._collected_drop_reasons = prev_reasons
 
     def _retry_failed_handler_stops(
         self,
@@ -1097,6 +1136,8 @@ class YydsLogger:
                 self._failed_handler_stops.append(handler)
                 if first_error is None:
                     first_error = exc
+            finally:
+                self._collect_handler_metrics(handler)
         if strict and first_error is not None:
             raise RuntimeError("Failed to finish stopping logger handlers") from first_error
 
@@ -1163,8 +1204,20 @@ class YydsLogger:
                     if sink_path is not None and os.path.abspath(sink_path) == new_file_path:
                         same_file_path = True
                         break
-            if same_file_path and os.path.exists(new_file_path) and not os.access(new_file_path, os.W_OK):
-                raise PermissionError(self._msg("ERR_DIR_NOT_WRITABLE", dir=new_file_path))
+            if same_file_path:
+                # Probe writability atomically via O_WRONLY|O_APPEND (no O_CREAT) so
+                # a concurrent rotation renaming ``new_file_path`` between exists()
+                # and access() cannot trigger a spurious PermissionError (TOCTOU).
+                try:
+                    probe_fd = os.open(new_file_path, os.O_WRONLY | os.O_APPEND)
+                except FileNotFoundError:
+                    pass
+                except PermissionError as exc:
+                    raise PermissionError(
+                        self._msg("ERR_DIR_NOT_WRITABLE", dir=new_file_path)
+                    ) from exc
+                else:
+                    os.close(probe_fd)
 
             # Recompute effective levels before building the isolated handler
             # set.  The current core remains untouched while files are opened
@@ -1294,6 +1347,15 @@ class YydsLogger:
                 if handler_id not in old_handler_ids
             }
             handlers.update(new_handlers)
+            for new_handler in new_handlers.values():
+                if getattr(new_handler, "_colorize", False) and not getattr(
+                    new_handler, "_is_formatter_dynamic", False
+                ):
+                    precolorized = getattr(new_handler, "_precolorized_formats", None)
+                    if isinstance(precolorized, dict):
+                        for level_name in core.levels_ansi_codes:
+                            if level_name not in precolorized:
+                                new_handler.update_format(level_name)
             core.handlers = handlers
             core.min_level = min(
                 (handler.levelno for handler in handlers.values()),
@@ -1388,18 +1450,19 @@ class YydsLogger:
             raise ValueError("Cannot parse retention from: '%s'" % retention)
 
         custom_format = values.get("custom_format")
-        if custom_format:
+        if custom_format is not None:
             if not isinstance(custom_format, str):
                 raise TypeError(
                     "Invalid format, it should be a string, not: '%s'" % type(custom_format).__name__
                 )
-            from .yyds_loguru._colorizer import Colorizer
-            try:
-                Colorizer.prepare_format(custom_format + "\n{exception}")
-            except ValueError as exc:
-                raise ValueError(
-                    "Invalid format, color markups could not be parsed correctly"
-                ) from exc
+            if custom_format:
+                from .yyds_loguru._colorizer import Colorizer
+                try:
+                    Colorizer.prepare_format(custom_format + "\n{exception}")
+                except ValueError as exc:
+                    raise ValueError(
+                        "Invalid format, color markups could not be parsed correctly"
+                    ) from exc
 
         if lang not in ('zh', 'en'):
             raise ValueError(get_message(lang, 'ERR_LANGUAGE'))
@@ -1569,6 +1632,18 @@ class YydsLogger:
             if process_isolated
             else None
         )
+        archive_tmp_pattern = (
+            re.compile(
+                r"^"
+                + re.escape(base_root if process_isolated else root)
+                + (r"\.pid\d+" if process_isolated else r"")
+                + ts_pattern
+                + re.escape(archive_suffix)
+                + r"\.tmp\.(?P<tmp_pid>\d+)\.\d+(?:\.\d+)?$"
+            )
+            if self.compression
+            else None
+        )
         expiry_seconds = duration.total_seconds()
 
         def retain_archives(logs) -> None:
@@ -1580,7 +1655,7 @@ class YydsLogger:
                         for entry in entries:
                             if entry.name.startswith(pid_prefix):
                                 try:
-                                    if entry.is_file():
+                                    if entry.is_file(follow_symlinks=False):
                                         candidates.add(os.path.abspath(entry.path))
                                 except OSError:
                                     continue
@@ -1588,7 +1663,7 @@ class YydsLogger:
                     pass
             current_pid = os.getpid()
             for absolute_path in candidates:
-                if absolute_path == active_path:
+                if absolute_path == active_path or os.path.islink(absolute_path):
                     continue
                 eligible = bool(archive_pattern.match(absolute_path))
                 if not eligible and pid_archive_pattern is not None:
@@ -1600,6 +1675,12 @@ class YydsLogger:
                             owner_pid = int(match.group("pid"))
                             if owner_pid != current_pid and not _is_pid_alive(owner_pid):
                                 eligible = True
+                if not eligible and archive_tmp_pattern is not None:
+                    tmp_match = archive_tmp_pattern.match(absolute_path)
+                    if tmp_match is not None:
+                        tmp_pid = int(tmp_match.group("tmp_pid"))
+                        if tmp_pid != current_pid and not _is_pid_alive(tmp_pid):
+                            eligible = True
                 if not eligible:
                     continue
                 try:
@@ -1622,6 +1703,7 @@ class YydsLogger:
             sys.stdout,
             format=log_format,
             enqueue=self.console_enqueue,
+            defer_format=self.defer_format if self.console_enqueue else False,
             diagnose=self.diagnose,
             backtrace=self.backtrace,
             serialize=self.console_serialize,
@@ -1713,34 +1795,42 @@ class YydsLogger:
             restore_fn = restore_exception_handler
         return restore_fn(self)
 
-    def _uncollected_active_handlers(self):
-        return [
-            handler
-            for handler in getattr(self.logger._core, "handlers", {}).values()
-            if not getattr(handler, "_metrics_collected", False)
-        ]
+    def _active_handlers_snapshot(self):
+        return list(getattr(self.logger._core, "handlers", {}).values())
 
     def get_queue_dropped(self) -> int:
         """Return records dropped by queue overflow or serialization failure."""
         current = sum(
-            int(getattr(handler, "dropped_messages", 0))
-            for handler in self._uncollected_active_handlers()
+            max(
+                0,
+                int(getattr(handler, "dropped_messages", 0))
+                - int(getattr(handler, "_collected_dropped", 0)),
+            )
+            for handler in self._active_handlers_snapshot()
         )
         return self._dropped_messages_total + current
 
     def get_queue_serialization_errors(self) -> int:
         """Return records rejected by formatting or serialization failure."""
         current = sum(
-            int(getattr(handler, "serialization_errors", 0))
-            for handler in self._uncollected_active_handlers()
+            max(
+                0,
+                int(getattr(handler, "serialization_errors", 0))
+                - int(getattr(handler, "_collected_serialization", 0)),
+            )
+            for handler in self._active_handlers_snapshot()
         )
         return self._serialization_errors_total + current
 
     def get_sink_errors(self) -> int:
         """Return cumulative sink write or rotation errors across active and retired handlers."""
         current = sum(
-            int(getattr(handler, "sink_errors", 0))
-            for handler in self._uncollected_active_handlers()
+            max(
+                0,
+                int(getattr(handler, "sink_errors", 0))
+                - int(getattr(handler, "_collected_sink_errors", 0)),
+            )
+            for handler in self._active_handlers_snapshot()
         )
         return self._sink_errors_total + current
 
@@ -1753,9 +1843,11 @@ class YydsLogger:
 
     def _queue_drop_reasons(self) -> Dict[str, int]:
         reasons = dict(self._drop_reasons_total)
-        for handler in self._uncollected_active_handlers():
+        for handler in self._active_handlers_snapshot():
+            prev_reasons = getattr(handler, "_collected_drop_reasons", None) or {}
             for reason, count in getattr(handler, "drop_reasons", {}).items():
-                reasons[reason] = reasons.get(reason, 0) + int(count)
+                delta = max(0, int(count) - int(prev_reasons.get(reason, 0)))
+                reasons[reason] = reasons.get(reason, 0) + delta
         return reasons
 
     def get_queue_status(self) -> Dict[str, Any]:
@@ -1802,6 +1894,10 @@ class YydsLogger:
                         "writer_alive": bool(getattr(handler, "writer_alive", False)),
                         "dropped_messages": int(getattr(handler, "dropped_messages", 0)),
                         "serialization_errors": int(getattr(handler, "serialization_errors", 0)),
+                        "sink_errors": int(getattr(handler, "sink_errors", 0)),
+                        "pending_compressions": int(
+                            getattr(getattr(handler, "_sink", None), "pending_compressions", 0)
+                        ),
                         "drop_reasons": getattr(handler, "drop_reasons", {}),
                         "last_error": (
                             repr(getattr(handler, "last_error", None))
@@ -2009,39 +2105,48 @@ class YydsLogger:
         return level
 
     def log(self, level: Union[str, int], message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.log(self._normalize_log_level_arg(level), message, *args, **kwargs)
 
     def debug(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.debug(message, *args, **kwargs)
 
     def info(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.info(message, *args, **kwargs)
 
     def warning(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.warning(message, *args, **kwargs)
 
     def error(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.error(message, *args, **kwargs)
 
     def critical(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.critical(message, *args, **kwargs)
 
     def exception(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.exception(message, *args, **kwargs)
 
     def success(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.success(message, *args, **kwargs)
 
     def trace(self, message: str, *args: Any, **kwargs: Any) -> None:
-        self._ensure_open()
+        if self._cleanup_state != "open":
+            self._ensure_open()
         return self._logger_d1.trace(message, *args, **kwargs)
 
     def log_decorator(self, msg: Any = None, level: Union[str, int] = "ERROR", trace: bool = True,
@@ -2104,14 +2209,17 @@ class YydsLogger:
                 f"{self._msg('LABEL_CODE')}: {line_content}"
             )
 
-            if level_no is not None:
-                d2.log(self._normalize_log_level_arg(level), full_error_msg)
-            else:
-                d2.error(full_error_msg)
+            effective_level = (
+                self._normalize_log_level_arg(level) if level_no is not None else "ERROR"
+            )
+            d2.log(effective_level, full_error_msg)
 
             if trace:
-                # 记录完整的异常堆栈
-                self.logger.opt(depth=2, exception=True).error(self._msg('FULL_EXCEPTION_STACK'))
+                # 记录完整的异常堆栈（遵循装饰器指定的 level 并直接传入 error）
+                exc_opt: Any = error if isinstance(error, BaseException) else True
+                self.logger.opt(depth=2, exception=exc_opt).log(
+                    effective_level, self._msg('FULL_EXCEPTION_STACK')
+                )
 
                 # 记录调用链信息
                 if len(tb) > 1:
@@ -2119,7 +2227,7 @@ class YydsLogger:
                         f"{frame.filename}:{frame.lineno}:{frame.name}"
                         for frame in tb[-3:]
                     ]
-                    d2.error(self._msg('CALL_CHAIN', chain=' -> '.join(call_chain)))
+                    d2.log(effective_level, self._msg('CALL_CHAIN', chain=' -> '.join(call_chain)))
 
             # 记录函数调用结束（INFO 不输出时跳过）
             if self._info_level_no >= self._effective_min_level_no():
@@ -2354,13 +2462,13 @@ class YydsLogger:
         core = self.logger._core
         with core.lock:
             handlers = core.handlers.copy()
-            for handler in handlers.values():
-                if not getattr(handler, "_enqueue", False) or getattr(handler, "writer_alive", False):
-                    if deadline is None:
-                        handler.complete_queue()
-                    else:
-                        handler.complete_queue(timeout=max(0.0, deadline - monotonic()))
-                tasks.extend(handler.tasks_to_complete())
+        for handler in handlers.values():
+            if not getattr(handler, "_enqueue", False) or getattr(handler, "writer_alive", False):
+                if deadline is None:
+                    handler.complete_queue()
+                else:
+                    handler.complete_queue(timeout=max(0.0, deadline - monotonic()))
+            tasks.extend(handler.tasks_to_complete())
 
         class _ShutdownCompleter:
             _tasks = tasks
@@ -2389,11 +2497,20 @@ class YydsLogger:
             )
         else:
             completer = complete_fn(timeout=remaining)
+        if not getattr(completer, "_tasks", True):
+            return
         remaining = self._remaining_timeout(deadline)
         if remaining is None:
             await completer
             return
         if remaining <= 0:
+            for task in getattr(completer, "_tasks", ()):
+                close_coro = getattr(task, "close", None)
+                if callable(close_coro):
+                    try:
+                        close_coro()
+                    except Exception:
+                        pass
             raise TimeoutError(self._msg("ERR_SHUTDOWN_TIMEOUT_REACHED"))
         try:
             await asyncio.wait_for(completer, timeout=remaining)

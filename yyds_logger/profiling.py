@@ -272,6 +272,9 @@ async def _trace_async(func, *args, _current_task=None, _target_code=None, **kwa
 def print_report(logger, func, total_duration_ms, line_times, line_hits):
     if getattr(logger, "_cleanup_state", "open") != "open":
         return
+    core = logger.logger._core
+    if not core.handlers or logger._info_level_no < core.min_level:
+        return
     func_name = _callable_name(func)
     d3_logger = logger.logger.opt(depth=3)
     try:

@@ -2,7 +2,7 @@ import sys
 import traceback
 from time import monotonic
 
-from ._locks_machinery import create_handler_lock
+from ._locks_machinery import create_leaf_lock
 
 
 class ErrorInterceptor:
@@ -11,7 +11,7 @@ class ErrorInterceptor:
         self._handler_id = handler_id
         self._max_per_window = max_per_window
         self._window_seconds = window_seconds
-        self._rate_lock = create_handler_lock()
+        self._rate_lock = create_leaf_lock()
         self._window_start = 0.0
         self._window_count = 0
         self._suppressed = 0
@@ -76,4 +76,4 @@ class ErrorInterceptor:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._rate_lock = create_handler_lock()
+        self._rate_lock = create_leaf_lock()

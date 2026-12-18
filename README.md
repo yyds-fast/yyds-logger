@@ -174,7 +174,7 @@ record 快照并入队，实际格式化由 writer 执行；因此动态 format 
 ```python
 status = logger.get_queue_status()
 print(status["depth"], status["utilization"], status["drop_reasons"])
-print(logger.get_sink_errors())  # {"total": ..., "by_handler": ...}
+print(logger.get_sink_errors())  # 累计 sink 写入/轮转/后台压缩错误次数（int）
 ```
 
 需要切换格式、级别或队列策略时，可用 `reconfigure()` 原子替换本实例管理的 sinks；失败时旧配置会继续生效：

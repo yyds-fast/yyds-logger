@@ -3134,3 +3134,1066 @@ def test_builtin_retention_ignores_concurrently_deleted_files(tmp_path):
 
     Retention.retention_age([missing, str(old2)], 60)
     assert not old2.exists()
+
+
+def test_handler_and_file_sink_have_no_reference_cycle_on_cleanup(tmp_path):
+    import gc
+    import weakref
+
+    gc.collect()
+    gc.disable()
+    try:
+        logger = YydsLogger(
+            "no-cycle",
+            log_dir=str(tmp_path),
+            enqueue=True,
+            console_level="OFF",
+            compression=None,
+        )
+        handler = next(iter(logger.logger._core.handlers.values()))
+        sink = handler._sink
+        href = weakref.ref(handler)
+        sref = weakref.ref(sink)
+        del handler, sink
+        logger.cleanup()
+        assert href() is None
+        assert sref() is None
+    finally:
+        gc.enable()
+        gc.collect()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fork") or not os.path.isdir("/proc/self/fd"),
+    reason="POSIX os.fork() and /proc/self/fd required",
+)
+def test_fork_process_isolation_closes_inherited_parent_log_fd(tmp_path):
+    log_dir = str(tmp_path)
+    logger = YydsLogger(
+        "fork-fd-clean",
+        log_dir=log_dir,
+        process_isolation=True,
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+    )
+    parent_pid = os.getpid()
+    try:
+        logger.info("parent-only-record")
+        logger.flush()
+
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(r_fd)
+                child_pid = os.getpid()
+                open_in_log_dir = []
+                for fd_name in os.listdir("/proc/self/fd"):
+                    try:
+                        target = os.readlink(f"/proc/self/fd/{fd_name}")
+                    except OSError:
+                        continue
+                    if log_dir in target:
+                        open_in_log_dir.append(os.path.basename(target))
+                logger.info("child-only-record")
+                logger.cleanup()
+                payload = "|".join(sorted(open_in_log_dir)).encode("utf-8")
+                os.write(w_fd, payload)
+                os.close(w_fd)
+                os._exit(0 if f"fork-fd-clean.pid{parent_pid}.log" not in open_in_log_dir and f"fork-fd-clean.pid{child_pid}.log" in open_in_log_dir else 2)
+            except BaseException:
+                os._exit(3)
+
+        os.close(w_fd)
+        raw = os.read(r_fd, 4096).decode("utf-8")
+        os.close(r_fd)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child open fds: {raw!r}"
+        assert f"fork-fd-clean.pid{parent_pid}.log" not in raw
+        assert f"fork-fd-clean.pid{pid}.log" in raw
+    finally:
+        logger.cleanup()
+
+    parent_text = (tmp_path / f"fork-fd-clean.pid{parent_pid}.log").read_text(encoding="utf-8")
+    assert parent_text.count("parent-only-record") == 1
+    assert "child-only-record" not in parent_text
+
+
+def test_locks_machinery_tiered_order_and_fork_safe_queue_depth(tmp_path):
+    from yyds_logger.yyds_loguru import _locks_machinery
+    from yyds_logger.yyds_loguru._simple_sinks import AsyncSink
+
+    logger = YydsLogger(
+        "tiered-locks",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        handler = next(iter(logger.logger._core.handlers.values()))
+        if hasattr(os, "register_at_fork"):
+            assert logger.logger._core.lock in _locks_machinery.logger_locks
+            assert handler._lock in _locks_machinery.handler_locks
+            assert handler._queue_lock in _locks_machinery.handler_locks
+            assert handler._counter_lock in _locks_machinery.leaf_locks
+            assert handler._flush_state_lock in _locks_machinery.leaf_locks
+            assert handler._error_interceptor._rate_lock in _locks_machinery.leaf_locks
+
+            async def dummy_sink(_msg):
+                return None
+
+            async_sink = AsyncSink(dummy_sink, None, handler._error_interceptor)
+            assert async_sink._lock in _locks_machinery.leaf_locks
+
+        # Simulate forked child querying queue_depth before lazy thread-queue reinit.
+        orig_pid = handler._owner_process_pid
+        handler._owner_process_pid = orig_pid + 999999
+        try:
+            assert handler.queue_depth == 0
+        finally:
+            handler._owner_process_pid = orig_pid
+    finally:
+        logger.cleanup()
+
+    if hasattr(os, "fork"):
+        # Stress concurrent logging + os.fork() in a clean subprocess (free of pytest-cov's
+        # multithreaded trace lock) to verify tiered lock ordering never AB-BA deadlocks.
+        script = f"""
+import os, threading
+from yyds_logger import YydsLogger
+
+logger = YydsLogger(
+    "fork-err-stress",
+    log_dir={str(tmp_path)!r},
+    process_isolation=True,
+    enqueue=True,
+    console_level="OFF",
+    compression=None,
+)
+stop_flag = threading.Event()
+def spam():
+    while not stop_flag.is_set():
+        logger.info("pre-fork-msg")
+
+worker = threading.Thread(target=spam, daemon=True)
+worker.start()
+try:
+    for _ in range(5):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                logger.info("child-post-fork")
+                logger.cleanup()
+                os._exit(0)
+            except BaseException:
+                os._exit(4)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+finally:
+    stop_flag.set()
+    worker.join(timeout=3.0)
+    logger.cleanup()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_complete_queue_wakes_immediately_on_concurrent_stop_or_writer_exit(tmp_path, monkeypatch):
+    # Case 1: complete_queue races with stop() putting None ahead of FLUSH_MARKER.
+    logger = YydsLogger(
+        "flush-stop-race",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+        shutdown_timeout=10.0,
+    )
+    try:
+        handler = next(iter(logger.logger._core.handlers.values()))
+        gate = threading.Event()
+        entered = threading.Event()
+        orig_write = handler._sink.write
+
+        def slow_write(msg):
+            entered.set()
+            gate.wait(timeout=2.0)
+            return orig_write(msg)
+
+        handler._sink.write = slow_write
+        logger.info("trigger-slow")
+        assert entered.wait(timeout=2.0)
+
+        flush_errors = []
+
+        def run_flush():
+            try:
+                handler.complete_queue(timeout=5.0)
+            except BaseException as exc:
+                flush_errors.append(exc)
+
+        def run_stop():
+            handler.stop(timeout=5.0)
+
+        t_stop = threading.Thread(target=run_stop)
+        t_flush = threading.Thread(target=run_flush)
+        t_stop.start()
+        time.sleep(0.03)
+        t_flush.start()
+        time.sleep(0.03)
+        t0 = time.monotonic()
+        gate.set()
+        t_stop.join(timeout=2.0)
+        t_flush.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not t_stop.is_alive()
+        assert not t_flush.is_alive()
+        assert elapsed < 1.5
+        assert flush_errors == []
+    finally:
+        logger.cleanup()
+
+    # Case 2: writer thread exits unexpectedly via BaseException while complete_queue is waiting.
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    logger2 = YydsLogger(
+        "flush-crash-wake",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression=None,
+        shutdown_timeout=10.0,
+    )
+    try:
+        handler2 = next(iter(logger2.logger._core.handlers.values()))
+        gate2 = threading.Event()
+        entered2 = threading.Event()
+
+        def fatal_write(_msg):
+            entered2.set()
+            gate2.wait(timeout=2.0)
+            raise BaseException("simulated fatal writer crash")
+
+        handler2._sink.write = fatal_write
+        logger2.info("crash-msg")
+        assert entered2.wait(timeout=2.0)
+
+        result = []
+
+        def wait_flush():
+            try:
+                handler2.complete_queue(timeout=5.0)
+            except BaseException as exc:
+                result.append(exc)
+
+        t_wait = threading.Thread(target=wait_flush)
+        t_wait.start()
+        time.sleep(0.03)
+        t0 = time.monotonic()
+        gate2.set()
+        t_wait.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not t_wait.is_alive()
+        assert elapsed < 1.5
+        assert len(result) == 1 and isinstance(result[0], RuntimeError)
+    finally:
+        logger2.cleanup()
+
+
+def test_atomic_compression_uses_temp_file_and_cleans_up(tmp_path):
+    import gzip
+    from yyds_logger.yyds_loguru._file_sink import Compression
+
+    src = tmp_path / "atomic.2026-01-01_00-00-00.log"
+    src.write_text("hello atomic gzip\n", encoding="utf-8")
+    final_gz = tmp_path / "atomic.2026-01-01_00-00-00.log.gz"
+    seen_targets = []
+
+    def spy_compress(path_in, path_out):
+        seen_targets.append(path_out)
+        # Final destination must not exist yet while compression is in progress.
+        assert not final_gz.exists()
+        assert ".tmp." in os.path.basename(path_out)
+        Compression.gzip_compress(path_in, path_out, compresslevel=6)
+
+    Compression.compression(str(src), ".gz", spy_compress)
+    assert len(seen_targets) == 1
+    assert not src.exists()
+    assert final_gz.exists()
+    assert list(tmp_path.glob("*.tmp.*")) == []
+    with gzip.open(final_gz, "rt", encoding="utf-8") as fh:
+        assert fh.read() == "hello atomic gzip\n"
+
+    # Verify failed compression removes temp file and never creates final target.
+    src2 = tmp_path / "atomic_fail.2026-01-01_00-00-01.log"
+    src2.write_text("keep me\n", encoding="utf-8")
+    final_gz2 = tmp_path / "atomic_fail.2026-01-01_00-00-01.log.gz"
+
+    def fail_compress(_path_in, path_out):
+        with open(path_out, "wb") as fh:
+            fh.write(b"corrupt")
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        Compression.compression(str(src2), ".gz", fail_compress)
+    assert src2.exists()
+    assert not final_gz2.exists()
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_rotation_recovers_when_external_rotator_deletes_old_file(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    logger = YydsLogger(
+        "ext-rotate-race",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        sink = fh._sink
+        sink._size_limit = 40
+        logger.info("initial-message-" + "x" * 35)
+
+        orig_close = sink._close_file
+        active_path = sink._file_path
+        moved_once = [False]
+
+        def close_and_external_move():
+            orig_close()
+            if not moved_once[0] and active_path and os.path.exists(active_path):
+                moved_once[0] = True
+                os.rename(active_path, active_path + ".external")
+
+        sink._close_file = close_and_external_move
+        logger.info("must-survive-external-rotation")
+        assert logger.get_sink_errors() == 0
+    finally:
+        logger.cleanup()
+
+    assert (tmp_path / "ext-rotate-race.log.external").exists()
+    assert "must-survive-external-rotation" in (tmp_path / "ext-rotate-race.log").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_time_rotation_write_batch_avoids_per_message_stat_and_rotates_on_boundary(tmp_path):
+    from datetime import timedelta
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    logger = YydsLogger(
+        "time-batch-watch",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        defer_format=True,
+        console_level="OFF",
+        rotation="00:00",
+        watch=True,
+        compression=None,
+    )
+    try:
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        sink = fh._sink
+        reopen_count = [0]
+        orig_reopen = sink._reopen_if_needed
+
+        def counted_reopen():
+            reopen_count[0] += 1
+            return orig_reopen()
+
+        sink._reopen_if_needed = counted_reopen
+        for i in range(1500):
+            logger.info("批处理时间轮转日志 {}", i)
+        logger.flush()
+        # Batched writes must call _reopen_if_needed per batch, not once per message.
+        assert reopen_count[0] < 300
+
+        # Push rotation limit into the past to verify boundary rotation still triggers.
+        sink._rotation_function._limit = sink._rotation_function._limit - timedelta(days=2)
+        logger.info("triggers-time-rotation")
+        logger.flush()
+    finally:
+        logger.cleanup()
+
+    archives = list(tmp_path.glob("time-batch-watch.20*.log"))
+    assert len(archives) >= 1
+    assert "triggers-time-rotation" in (tmp_path / "time-batch-watch.log").read_text(encoding="utf-8")
+
+
+def test_stream_sink_write_batch_and_console_enqueue_defer_format(tmp_path, monkeypatch):
+    class CountingStream:
+        def __init__(self):
+            self.writes = []
+            self.flushes = 0
+
+        def write(self, text):
+            self.writes.append(text)
+            return len(text)
+
+        def flush(self):
+            self.flushes += 1
+
+    stream = CountingStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    logger = YydsLogger(
+        "console-batch",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        defer_format=True,
+        console_enqueue=True,
+        compression=None,
+    )
+    try:
+        status = logger.get_queue_status()
+        assert len(status["handlers"]) == 2
+        assert all(item["defer_format"] for item in status["handlers"])
+        assert all("sink_errors" in item and "pending_compressions" in item for item in status["handlers"])
+        for i in range(400):
+            logger.info("console-msg-{}", i)
+        logger.flush()
+    finally:
+        logger.cleanup()
+
+    combined = "".join(stream.writes)
+    assert "console-msg-0" in combined
+    assert "console-msg-399" in combined
+    # Batching should coalesce 400 messages into far fewer than 400 write calls.
+    assert len(stream.writes) < 250
+
+
+def test_health_checker_counts_extended_archives_and_accepts_pathlike(tmp_path):
+    for fname in ("a.log", "a.1.log.gz", "a.2.log.bz2", "a.3.log.xz", "a.4.log.tar.gz", "ignore.txt"):
+        (tmp_path / fname).write_text("data", encoding="utf-8")
+    result = LogHealthChecker(language="en").check_health(tmp_path)
+    assert result["status"] in {"healthy", "warning", "critical"}
+    assert result["metrics"]["log_files_count"] == 5
+
+
+def test_aware_now_fast_path_edge_cases(monkeypatch):
+    import datetime as dt_mod
+    from yyds_logger.yyds_loguru import _datetime
+
+    # Normal positive timestamp matches datetime.fromtimestamp to the microsecond.
+    now = _datetime.aware_now()
+    ref = dt_mod.datetime.fromtimestamp(now.timestamp(), now.tzinfo)
+    assert abs((now - ref).total_seconds()) < 1e-6
+
+    # Negative (pre-1970) timestamp falls back cleanly.
+    monkeypatch.setattr(_datetime, "time", lambda: -100.25)
+    neg = _datetime.aware_now()
+    assert neg.year in (1969, 1970)
+
+    # POSIX leap second (tm_sec == 60) is clamped safely to 59.
+    class FakeLeapTime:
+        tm_year = 2026
+        tm_mon = 6
+        tm_mday = 30
+        tm_hour = 23
+        tm_min = 59
+        tm_sec = 60
+        tm_gmtoff = 0
+        tm_zone = "UTC"
+
+    monkeypatch.setattr(_datetime, "_LAST_NOW", (None, None, None, 0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(_datetime, "time", lambda: 1782863999.5)
+    monkeypatch.setattr(_datetime, "localtime", lambda _ts: FakeLeapTime())
+    leap_dt = _datetime.aware_now()
+    assert leap_dt.second == 59
+    assert leap_dt.microsecond == 500000
+
+
+def test_rotation_time_weekday_accuracy_and_o1_advancement_on_clock_jump(tmp_path):
+    import datetime as dt
+    from types import SimpleNamespace
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    # 1. Friday 2026-12-18 10:00 UTC + "monday at 12:00" must schedule Monday 2026-12-21 12:00.
+    p_fri = tmp_path / "fri.log"
+    p_fri.write_text("", encoding="utf-8")
+    fri_10 = dt.datetime(2026, 12, 18, 10, 0, tzinfo=dt.timezone.utc)
+    os.utime(p_fri, (fri_10.timestamp(), fri_10.timestamp()))
+    rot_fri = FileSink._make_rotation_function("monday at 12:00")
+    with open(p_fri, "a", encoding="utf-8") as fh:
+        assert rot_fri(SimpleNamespace(record={"time": fri_10}), fh) is False
+    assert rot_fri._limit == dt.datetime(2026, 12, 21, 12, 0)
+    assert rot_fri._limit.weekday() == 0
+
+    # 2. Monday 2026-12-21 10:00 UTC + "monday at 12:00" stays same-day Monday 12:00.
+    p_mon1 = tmp_path / "mon1.log"
+    p_mon1.write_text("", encoding="utf-8")
+    mon_10 = dt.datetime(2026, 12, 21, 10, 0, tzinfo=dt.timezone.utc)
+    os.utime(p_mon1, (mon_10.timestamp(), mon_10.timestamp()))
+    rot_mon1 = FileSink._make_rotation_function("monday at 12:00")
+    with open(p_mon1, "a", encoding="utf-8") as fh:
+        assert rot_mon1(SimpleNamespace(record={"time": mon_10}), fh) is False
+    assert rot_mon1._limit == dt.datetime(2026, 12, 21, 12, 0)
+
+    # 3. Monday 2026-12-21 14:00 UTC + "monday at 12:00" advances to next Monday 2026-12-28 12:00.
+    p_mon2 = tmp_path / "mon2.log"
+    p_mon2.write_text("", encoding="utf-8")
+    mon_14 = dt.datetime(2026, 12, 21, 14, 0, tzinfo=dt.timezone.utc)
+    os.utime(p_mon2, (mon_14.timestamp(), mon_14.timestamp()))
+    rot_mon2 = FileSink._make_rotation_function("monday at 12:00")
+    with open(p_mon2, "a", encoding="utf-8") as fh:
+        assert rot_mon2(SimpleNamespace(record={"time": mon_14}), fh) is False
+    assert rot_mon2._limit == dt.datetime(2026, 12, 28, 12, 0)
+
+    # 4. 50-year jump (1975 -> 2026) must complete in O(1) without hanging the writer.
+    old_ts = dt.datetime(1975, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+    now_ts = dt.datetime(2026, 12, 18, 14, 30, tzinfo=dt.timezone.utc)
+    for spec in ("10 seconds", "00:00", "monday at 12:00", "hourly"):
+        p_jump = tmp_path / f"jump_{spec.replace(' ', '_').replace(':', '_')}.log"
+        p_jump.write_text("", encoding="utf-8")
+        os.utime(p_jump, (old_ts.timestamp(), old_ts.timestamp()))
+        rot = FileSink._make_rotation_function(spec)
+        t0 = time.monotonic()
+        with open(p_jump, "a", encoding="utf-8") as fh:
+            assert rot(SimpleNamespace(record={"time": now_ts}), fh) is True
+        assert time.monotonic() - t0 < 0.1
+        assert rot._limit > now_ts.replace(tzinfo=None)
+
+
+def test_mp_queued_writer_exits_cleanly_on_closed_pipe_without_spinning(tmp_path):
+    for exc_factory in (
+        lambda: EOFError("pipe closed"),
+        lambda: ValueError("handle is closed"),
+    ):
+        logger = YydsLogger(
+            "mp-closed-pipe",
+            log_dir=str(tmp_path),
+            enqueue=True,
+            queue_backend="multiprocessing",
+            console_level="OFF",
+            compression=None,
+            shutdown_timeout=5.0,
+        )
+        try:
+            handler = next(iter(logger.logger._core.handlers.values()))
+
+            class BrokenQueue:
+                def __init__(self, make_exc):
+                    self._make_exc = make_exc
+                    self.calls = 0
+
+                def get(self):
+                    self.calls += 1
+                    raise self._make_exc()
+
+                def close(self):
+                    pass
+
+            # Stop the real writer, then verify _queued_writer exits immediately on BrokenQueue.
+            orig_queue = handler._queue
+            handler._queue = BrokenQueue(exc_factory)
+            stderr_buf = io.StringIO()
+            t0 = time.monotonic()
+            with contextlib.redirect_stderr(stderr_buf):
+                handler._queued_writer()
+            assert time.monotonic() - t0 < 0.5
+            assert handler._queue.calls == 1
+            assert handler._writer_exited is True
+            handler._queue = orig_queue
+            handler._writer_exited = False
+        finally:
+            logger.cleanup()
+
+
+def test_exception_formatter_handles_custom_bool_exceptions_and_base_exception_group(tmp_path):
+    class EmptyBoolError(Exception):
+        def __bool__(self):
+            return False
+
+    class BadBoolError(Exception):
+        def __bool__(self):
+            raise RuntimeError("bool exploded")
+
+    logger = YydsLogger(
+        "exc-bool-group",
+        log_dir=str(tmp_path),
+        env="dev",
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        try:
+            try:
+                raise ValueError("hidden-root-cause")
+            except ValueError as cause:
+                raise EmptyBoolError("outer-empty-bool") from cause
+        except EmptyBoolError as exc:
+            logger.exception("case-empty-bool-exc")
+            logger.logger.opt(exception=exc).error("case-empty-bool-opt")
+
+        try:
+            raise BadBoolError("outer-bad-bool")
+        except BadBoolError as exc:
+            logger.exception("case-bad-bool-exc")
+            logger.logger.opt(exception=exc).error("case-bad-bool-opt")
+
+        # Malformed non-type exc_type must not crash issubclass().
+        logger.logger.opt(exception=("not-a-type", None, None)).error("case-malformed-type")
+
+        import builtins
+
+        base_exc_group = getattr(builtins, "BaseExceptionGroup", None)
+        if base_exc_group is not None:
+            try:
+                raise base_exc_group("bg-root", [KeyboardInterrupt("inner-kbd-int")])
+            except base_exc_group:
+                logger.exception("case-base-exc-group")
+
+        assert logger.get_sink_errors() == 0
+    finally:
+        logger.cleanup()
+
+    content = (tmp_path / "exc-bool-group.log").read_text(encoding="utf-8")
+    assert content.count("hidden-root-cause") >= 2
+    assert content.count("outer-bad-bool") >= 2
+    assert "case-malformed-type" in content
+    if sys.version_info >= (3, 11):
+        assert "inner-kbd-int" in content
+
+
+def test_json_serialize_emits_strict_rfc8259_for_nan_inf_tuple_keys_and_cycles(tmp_path):
+    import json
+
+    def reject_non_rfc8259(token):
+        raise ValueError(f"non-RFC8259 JSON constant: {token}")
+
+    logger = YydsLogger(
+        "strict-json",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        serialize=True,
+        compression=None,
+    )
+    try:
+        cyc: dict = {"tag": "cycle"}
+        cyc["self"] = cyc
+        logger.bind(
+            bad_nan=float("nan"),
+            bad_inf=float("inf"),
+            bad_ninf=float("-inf"),
+            tuple_map={(1, 2): "pair"},
+            cyclic=cyc,
+            tags={"a", "b"},
+        ).error("critical-payment-event")
+        assert logger.get_queue_serialization_errors() == 0
+        assert logger.get_sink_errors() == 0
+    finally:
+        logger.cleanup()
+
+    lines = [
+        line
+        for line in (tmp_path / "strict-json.log").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 1
+    parsed = json.loads(lines[0], parse_constant=reject_non_rfc8259)
+    extra = parsed["record"]["extra"]
+    assert parsed["record"]["message"] == "critical-payment-event"
+    assert extra["bad_nan"] == "nan"
+    assert extra["bad_inf"] == "inf"
+    assert extra["bad_ninf"] == "-inf"
+    assert extra["tuple_map"]["(1, 2)"] == "pair"
+    assert extra["cyclic"]["self"] == "<circular dict>"
+    assert sorted(extra["tags"]) == ["a", "b"]
+
+
+def test_cleanup_records_sink_and_compression_errors_raised_during_shutdown(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    logger = YydsLogger(
+        "shutdown-metrics",
+        log_dir=str(tmp_path),
+        enqueue=True,
+        console_level="OFF",
+        compression="gz",
+        async_compression=True,
+    )
+    try:
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        sink = fh._sink
+        sink._size_limit = 60
+        allow_fail = threading.Event()
+        started = threading.Event()
+
+        def fail_during_shutdown(_path):
+            started.set()
+            allow_fail.wait(timeout=2.0)
+            raise OSError("ENOSPC during shutdown drain")
+
+        sink._compression_function = fail_during_shutdown
+        with contextlib.redirect_stderr(io.StringIO()):
+            logger.info("first-" + "a" * 50)
+            logger.info("second-triggers-async-compress-" + "b" * 50)
+            assert started.wait(timeout=2.0)
+
+            def release_soon():
+                time.sleep(0.05)
+                allow_fail.set()
+
+            releaser = threading.Thread(target=release_soon, daemon=True)
+            releaser.start()
+            logger.cleanup()
+            releaser.join(timeout=2.0)
+    finally:
+        logger.cleanup()
+
+    assert logger.get_sink_errors() >= 1
+
+
+def test_flush_async_no_spurious_timeout_without_tasks_and_closes_coro_on_timeout(tmp_path):
+    import warnings
+
+    async def scenario():
+        logger = YydsLogger(
+            "async-deadline",
+            log_dir=str(tmp_path),
+            enqueue=False,
+            console_level="OFF",
+            compression=None,
+        )
+        try:
+            # Already-expired deadline with zero async tasks must succeed cleanly.
+            await logger._flush_async_internal(deadline=time.monotonic() - 1.0)
+
+            # With an async coroutine task and expired deadline, raise TimeoutError
+            # and close the unawaited coroutine so no RuntimeWarning is emitted.
+            closed_flag = [False]
+
+            async def pending_coro():
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    closed_flag[0] = True
+
+            class FakeCompleter:
+                def __init__(self, coro):
+                    self._tasks = [coro]
+
+                def __await__(self):
+                    for task in self._tasks:
+                        yield from task.__await__()
+
+            coro = pending_coro()
+            orig_complete = logger.logger.complete
+            logger.logger.complete = lambda timeout=None: FakeCompleter(coro)
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    with pytest.raises(TimeoutError):
+                        await logger._flush_async_internal(deadline=time.monotonic() - 1.0)
+                assert coro.cr_frame is None
+                assert not any("never awaited" in str(w.message) for w in caught)
+            finally:
+                logger.logger.complete = orig_complete
+        finally:
+            await logger.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_decorator_level_parse_time_bool_guards_and_profiling_level_gate(tmp_path, monkeypatch):
+    import datetime as dt
+    import inspect
+    from yyds_logger.yyds_loguru._string_parsers import parse_time
+
+    # 1. Locale-independent 12-hour AM/PM time parsing.
+    assert parse_time("12:00 AM") == dt.time(0, 0)
+    assert parse_time("12:30 PM") == dt.time(12, 30)
+    assert parse_time("10:30PM") == dt.time(22, 30)
+    assert parse_time("1:05 am") == dt.time(1, 5)
+    for bad in ("0:30 AM", "13:00 PM"):
+        with pytest.raises(ValueError):
+            parse_time(bad)
+
+    # 2. Falsy non-str custom_format rejected.
+    for bad_fmt in (False, 0, []):
+        with pytest.raises(TypeError):
+            YydsLogger(
+                "bad-fmt",
+                log_dir=str(tmp_path),
+                custom_format=bad_fmt,  # type: ignore[arg-type]
+                enqueue=False,
+                console_level="OFF",
+            )
+
+    # 3. log_decorator(level="WARNING", trace=True) logs summary, traceback, and call chain at WARNING.
+    logger = YydsLogger(
+        "dec-warn-trace",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        file_level="WARNING",
+        compression=None,
+    )
+    try:
+        # Direct embedded logger rejects bool levels/handler_ids.
+        with pytest.raises(TypeError):
+            logger.logger.add(lambda _m: None, level=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            logger.logger.remove(False)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            logger.logger.level("BOOL_LVL", no=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            logger.logger.log(True, "bad-bool-level")  # type: ignore[arg-type]
+
+        def inner_boom():
+            raise ValueError("warning-level-boom")
+
+        @logger.log_decorator(level="WARNING", trace=True, reraise=False)
+        def outer_call():
+            return inner_boom()
+
+        assert outer_call() is None
+
+        # 4. profiling.print_report skips getsourcelines when INFO is filtered out.
+        source_called = [False]
+        orig_getsourcelines = inspect.getsourcelines
+
+        def spy_getsourcelines(obj):
+            source_called[0] = True
+            return orig_getsourcelines(obj)
+
+        monkeypatch.setattr(inspect, "getsourcelines", spy_getsourcelines)
+        from yyds_logger.profiling import print_report
+
+        print_report(logger, outer_call, 1.0, {}, {})
+        assert source_called[0] is False
+    finally:
+        logger.cleanup()
+
+    content = (tmp_path / "dec-warn-trace.log").read_text(encoding="utf-8")
+    assert "warning-level-boom" in content
+    assert "| WARNING" in content
+    assert "| ERROR" not in content
+
+
+def test_contextualize_does_not_block_event_loop_during_flush_async(tmp_path):
+    async def scenario():
+        logger = YydsLogger(
+            "ctx-nonblock",
+            log_dir=str(tmp_path),
+            enqueue=True,
+            console_level="OFF",
+            compression=None,
+        )
+        try:
+            handler = next(iter(logger.logger._core.handlers.values()))
+            gate = threading.Event()
+            entered = threading.Event()
+            orig_write = handler._sink.write
+
+            def slow_write(msg):
+                entered.set()
+                gate.wait(timeout=2.0)
+                return orig_write(msg)
+
+            handler._sink.write = slow_write
+            logger.info("slow-item")
+            assert entered.wait(timeout=2.0)
+
+            flush_task = asyncio.create_task(logger.flush_async())
+            await asyncio.sleep(0.05)
+
+            releaser = threading.Timer(0.25, gate.set)
+            releaser.start()
+            try:
+                t0 = time.monotonic()
+                with logger.contextualize(trace_id="fast-ctx"):
+                    assert logger.logger._core.context.get().get("trace_id") == "fast-ctx"
+                elapsed = time.monotonic() - t0
+                assert elapsed < 0.08, f"contextualize blocked event loop for {elapsed:.3f}s"
+                await flush_task
+            finally:
+                gate.set()
+                releaser.cancel()
+        finally:
+            await logger.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_reconfigure_swap_syncs_concurrent_custom_level_color_formats(tmp_path):
+    class TtyStream(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = TtyStream()
+    orig_stdout = sys.stdout
+    sys.stdout = stream
+    try:
+        logger = YydsLogger(
+            "swap-level-color",
+            log_dir=str(tmp_path),
+            enqueue=False,
+            compression=None,
+        )
+        try:
+            orig_swap = logger._swap_managed_handlers
+
+            def swap_with_concurrent_level(old_ids, new_ids, new_handlers):
+                # Register a new level AFTER staged handlers were built, right before swap.
+                logger.level("MID_SWAP", no=26, color="<cyan>")
+                return orig_swap(old_ids, new_ids, new_handlers)
+
+            logger._swap_managed_handlers = swap_with_concurrent_level  # type: ignore[method-assign]
+            logger.reconfigure(file_level="DEBUG")
+            logger.log("MID_SWAP", "colored-mid-swap-msg")
+            assert logger.get_sink_errors() == 0
+        finally:
+            logger.cleanup()
+    finally:
+        sys.stdout = orig_stdout
+
+    assert "colored-mid-swap-msg" in stream.getvalue()
+
+
+def test_logger_log_rejects_bool_even_after_int_0_and_1_cached_and_lockfree_memoize(tmp_path):
+    from yyds_logger.yyds_loguru._handler import memoize
+
+    logger = YydsLogger(
+        "bool-cache-bypass",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        logger.logger.log(0, "level-zero")
+        logger.logger.log(1, "level-one")
+        with pytest.raises(TypeError):
+            logger.logger.log(False, "must-fail-false")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            logger.logger.log(True, "must-fail-true")  # type: ignore[arg-type]
+    finally:
+        logger.cleanup()
+
+    calls = [0]
+
+    @memoize
+    def compute(x):
+        calls[0] += 1
+        return x * 2
+
+    assert compute(3) == 6
+    assert compute(3) == 6
+    assert calls[0] == 1
+    for i in range(100):
+        assert compute(i) == i * 2
+
+
+def test_retention_cleans_dead_pid_tmp_skips_symlinks_and_write_error_syncs_file_size(tmp_path):
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    dead_pid = 9999998
+    live_pid = os.getpid()
+    old_ts = time.time() - 3600
+
+    dead_tmp = tmp_path / f"rem.pid{dead_pid}.2026-01-01_00-00-00.log.gz.tmp.{dead_pid}.12345"
+    live_tmp = tmp_path / f"rem.pid{live_pid}.2026-01-01_00-00-00.log.gz.tmp.{live_pid}.12345"
+    dead_tmp.write_bytes(b"stale-tmp")
+    live_tmp.write_bytes(b"active-tmp")
+    os.utime(dead_tmp, (old_ts, old_ts))
+    os.utime(live_tmp, (old_ts, old_ts))
+
+    target_real = tmp_path / "external_real.log"
+    target_real.write_text("keep", encoding="utf-8")
+    symlink_archive = tmp_path / f"rem.pid{dead_pid}.2026-01-01_00-00-00.log.gz"
+    symlink_created = False
+    try:
+        os.symlink(target_real, symlink_archive)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        pass
+
+    logger = YydsLogger(
+        "rem",
+        log_dir=str(tmp_path),
+        process_isolation=True,
+        retention="10 seconds",
+        compression="gz",
+        enqueue=False,
+        console_level="OFF",
+    )
+    try:
+        assert not dead_tmp.exists()
+        assert live_tmp.exists()
+        if symlink_created:
+            assert symlink_archive.is_symlink()
+            assert target_real.exists()
+
+        # Verify FileSink syncs _file_size from OS after partial write OSError.
+        fh = next(h for h in logger.logger._core.handlers.values() if isinstance(h._sink, FileSink))
+        sink = fh._sink
+        real_file = sink._file
+
+        class PartialFailFile:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def write(self, data):
+                self._inner.write(data[:10])
+                self._inner.flush()
+                raise OSError("simulated ENOSPC after partial write")
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        before_size = sink._file_size
+        sink._file = PartialFailFile(real_file)
+        try:
+            with pytest.raises(OSError, match="ENOSPC"):
+                sink.write("0123456789abcdefghij\n")
+            assert sink._file_size == before_size + 10
+        finally:
+            sink._file = real_file
+    finally:
+        logger.cleanup()
+
+
+def test_reconfigure_same_path_has_no_toctou_permission_error_during_rotation(tmp_path, monkeypatch):
+    logger = YydsLogger(
+        "toctou-reconf",
+        log_dir=str(tmp_path),
+        enqueue=False,
+        console_level="OFF",
+        compression=None,
+    )
+    try:
+        log_file = tmp_path / "toctou-reconf.log"
+        assert log_file.exists()
+        orig_open = os.open
+
+        def vanish_on_probe(path, flags, *args, **kwargs):
+            if os.path.abspath(path) == str(log_file) and (flags & os.O_WRONLY):
+                raise FileNotFoundError(path)
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", vanish_on_probe)
+        # File disappearing mid-rotation must NOT raise a false PermissionError.
+        logger.reconfigure(file_level="DEBUG")
+
+        def deny_on_probe(path, flags, *args, **kwargs):
+            if os.path.abspath(path) == str(log_file) and (flags & os.O_WRONLY):
+                raise PermissionError(path)
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny_on_probe)
+        with pytest.raises(PermissionError):
+            logger.reconfigure(file_level="INFO")
+    finally:
+        logger.cleanup()

@@ -127,10 +127,19 @@ start_time = aware_now()
 context = ContextVar("loguru_context", default={})
 
 
-@functools.lru_cache(maxsize=512)
+_FILE_AND_MODULE_CACHE = {}
+
+
 def _get_file_and_module(co_filename):
+    cached = _FILE_AND_MODULE_CACHE.get(co_filename)
+    if cached is not None:
+        return cached
     file_name = basename(co_filename)
-    return RecordFile(file_name, co_filename), splitext(file_name)[0]
+    result = (RecordFile(file_name, co_filename), splitext(file_name)[0])
+    if len(_FILE_AND_MODULE_CACHE) >= 512:
+        _FILE_AND_MODULE_CACHE.clear()
+    _FILE_AND_MODULE_CACHE[co_filename] = result
+    return result
 
 
 _CACHED_PID = os.getpid()
@@ -991,7 +1000,7 @@ class Logger:
 
         if isinstance(level, str):
             levelno = self.level(level).no
-        elif isinstance(level, int):
+        elif isinstance(level, int) and not isinstance(level, bool):
             levelno = level
         else:
             raise TypeError(
@@ -1101,7 +1110,7 @@ class Logger:
         >>> logger.remove(i)
         >>> logger.info("No longer logging")
         """
-        if not (handler_id is None or isinstance(handler_id, int)):
+        if not (handler_id is None or (isinstance(handler_id, int) and not isinstance(handler_id, bool))):
             raise TypeError(
                 "Invalid handler id, it should be an integer as returned "
                 "by the 'add()' method (or None), not: '%s'" % type(handler_id).__name__
@@ -1116,20 +1125,24 @@ class Logger:
             else:
                 handler_ids = [handler_id]
 
-            deadline = None if timeout is None else monotonic() + max(0.0, float(timeout))
-            for handler_id in handler_ids:
+        deadline = None if timeout is None else monotonic() + max(0.0, float(timeout))
+        for current_id in handler_ids:
+            with self._core.lock:
+                if current_id not in self._core.handlers:
+                    continue
                 handlers = self._core.handlers.copy()
-                handler = handlers.pop(handler_id)
+                handler = handlers.pop(current_id)
 
-                # This needs to be done first in case "stop()" raises an exception
+                # Detach before calling "stop()" so concurrent loggers stop
+                # routing to it and core.lock is not held across blocking I/O.
                 levelnos = (h.levelno for h in handlers.values())
                 self._core.min_level = min(levelnos, default=float("inf"))
                 self._core.handlers = handlers
 
-                if deadline is None:
-                    handler.stop()
-                else:
-                    handler.stop(timeout=max(0.0, deadline - monotonic()))
+            if deadline is None:
+                handler.stop()
+            else:
+                handler.stop(timeout=max(0.0, deadline - monotonic()))
 
     def complete(self, timeout=None):
         """Wait for the end of enqueued messages and asynchronous tasks scheduled by handlers.
@@ -1186,12 +1199,12 @@ class Logger:
         deadline = None if timeout is None else monotonic() + max(0.0, float(timeout))
         with self._core.lock:
             handlers = self._core.handlers.copy()
-            for handler in handlers.values():
-                if deadline is None:
-                    handler.complete_queue()
-                else:
-                    handler.complete_queue(timeout=max(0.0, deadline - monotonic()))
-                tasks.extend(handler.tasks_to_complete())
+        for handler in handlers.values():
+            if deadline is None:
+                handler.complete_queue()
+            else:
+                handler.complete_queue(timeout=max(0.0, deadline - monotonic()))
+            tasks.extend(handler.tasks_to_complete())
 
         class AwaitableCompleter:
             _tasks = tasks
@@ -1548,15 +1561,14 @@ class Logger:
         >>> logger.info("Done.")
         Done. | {}
         """
-        with __self._core.lock:
-            new_context = {**__self._core.context.get(), **kwargs}
-            token = __self._core.context.set(new_context)
+        context_var = __self._core.context
+        new_context = {**context_var.get(), **kwargs}
+        token = context_var.set(new_context)
 
         try:
             yield
         finally:
-            with __self._core.lock:
-                __self._core.context.reset(token)
+            context_var.reset(token)
 
     def patch(self, patcher):
         """Attach a function to modify the record dict created by each logging call.
@@ -1690,7 +1702,7 @@ class Logger:
         if icon is None:
             icon = old_icon
 
-        if not isinstance(no, int):
+        if not isinstance(no, int) or isinstance(no, bool):
             raise TypeError(
                 "Invalid level no, it should be an integer, not: '%s'" % type(no).__name__
             )
@@ -2015,12 +2027,17 @@ class Logger:
         if not core.handlers:
             return
 
+        if level is True or level is False:
+            raise TypeError(
+                "Invalid level, it should be an integer or a string, not: 'bool'"
+            )
+
         try:
             level_id, _, level_no, _, record_level = core.levels_lookup[level]
         except (KeyError, TypeError):
             if isinstance(level, str):
                 raise ValueError("Level '%s' does not exist" % level) from None
-            if not isinstance(level, int):
+            if not isinstance(level, int) or isinstance(level, bool):
                 raise TypeError(
                     "Invalid level, it should be an integer or a string, not: '%s'"
                     % type(level).__name__
@@ -2100,10 +2117,11 @@ class Logger:
             record_thread = cached_thread[2]
         elapsed = current_datetime - start_time
 
-        if exception:
-            if isinstance(exception, BaseException):
-                type_, value, traceback = (type(exception), exception, exception.__traceback__)
-            elif isinstance(exception, tuple):
+        if isinstance(exception, BaseException):
+            type_, value, traceback = (type(exception), exception, exception.__traceback__)
+            exception = RecordException(type_, value, traceback)
+        elif exception:
+            if isinstance(exception, tuple):
                 type_, value, traceback = exception
             else:
                 type_, value, traceback = sys.exc_info()

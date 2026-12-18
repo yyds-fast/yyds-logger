@@ -1,10 +1,12 @@
 import collections
 import datetime
 import decimal
+import fnmatch
 import glob
 import math
 import numbers
 import os
+import re
 import shutil
 import string
 import sys
@@ -88,6 +90,19 @@ class Compression:
                 shutil.copyfileobj(f_in, f_out, length=262144)
 
     @staticmethod
+    def gzip_compress(path_in, path_out, *, compresslevel=6):
+        import gzip
+
+        with open(path_in, "rb") as f_in, open(path_out, "wb") as f_raw:
+            with gzip.GzipFile(
+                filename=os.path.basename(path_in),
+                mode="wb",
+                fileobj=f_raw,
+                compresslevel=compresslevel,
+            ) as f_out:
+                shutil.copyfileobj(f_in, f_out, length=262144)
+
+    @staticmethod
     def compression(path_in, ext, compress_function):
         path_out = "{}{}".format(path_in, ext)
 
@@ -96,12 +111,22 @@ class Compression:
             root, ext_before = os.path.splitext(path_in)
             renamed_path = generate_rename_path(root, ext_before + ext, creation_time)
             os.rename(path_out, renamed_path)
+
+        path_tmp = "{}.tmp.{}.{}".format(path_out, os.getpid(), threading.get_ident())
+        counter = 1
+        while os.path.exists(path_tmp):
+            counter += 1
+            path_tmp = "{}.tmp.{}.{}.{}".format(
+                path_out, os.getpid(), threading.get_ident(), counter
+            )
+
         try:
-            compress_function(path_in, path_out)
+            compress_function(path_in, path_tmp)
+            os.replace(path_tmp, path_out)
         except BaseException:
-            if os.path.exists(path_out):
+            if os.path.exists(path_tmp):
                 try:
-                    os.remove(path_out)
+                    os.remove(path_tmp)
                 except OSError:
                     pass
             raise
@@ -166,10 +191,42 @@ class Rotation:
         return current_size + msg_bytes > size_limit
 
     class RotationTime:
-        def __init__(self, step_forward, time_init=None):
+        _FREQUENCIES = (
+            string_parsers.Frequencies.hourly,
+            string_parsers.Frequencies.daily,
+            string_parsers.Frequencies.weekly,
+            string_parsers.Frequencies.monthly,
+            string_parsers.Frequencies.yearly,
+        )
+
+        def __init__(self, step_forward, time_init=None, *, weekday=None):
             self._step_forward = step_forward
             self._time_init = time_init
+            if weekday is None and getattr(step_forward, "func", None) is Rotation.forward_weekday:
+                weekday = step_forward.keywords.get("weekday")
+            self._weekday = weekday
             self._limit = None
+
+        def _advance_past(self, record_time):
+            step = self._step_forward
+            if step in self._FREQUENCIES:
+                self._limit = step(record_time)
+            elif step is Rotation.forward_day:
+                delta_days = (record_time - self._limit).days
+                if delta_days > 0:
+                    self._limit = self._limit + datetime.timedelta(days=delta_days)
+            elif getattr(step, "func", None) is Rotation.forward_weekday:
+                delta_days = (record_time - self._limit).days
+                if delta_days >= 7:
+                    self._limit = self._limit + datetime.timedelta(weeks=delta_days // 7)
+            elif getattr(step, "func", None) is Rotation.forward_interval:
+                interval = step.keywords.get("interval")
+                if interval is not None and interval.total_seconds() > 0:
+                    steps = int((record_time - self._limit) // interval) + 1
+                    self._limit = self._limit + interval * steps
+
+            while self._limit <= record_time:
+                self._limit = step(self._limit)
 
         def __call__(self, message, file):
             record_time = message.record["time"]
@@ -196,7 +253,9 @@ class Rotation:
                         microsecond=time_init.microsecond,
                     )
 
-                    if limit <= start_time:
+                    if limit <= start_time or (
+                        self._weekday is not None and limit.weekday() != self._weekday
+                    ):
                         limit = self._step_forward(limit)
 
                     if time_init.tzinfo is None:
@@ -208,8 +267,7 @@ class Rotation:
                 record_time = record_time.replace(tzinfo=None)
 
             if record_time >= self._limit:
-                while self._limit <= record_time:
-                    self._limit = self._step_forward(self._limit)
+                self._advance_past(record_time)
                 return True
             return False
 
@@ -237,6 +295,9 @@ class FileSink:
         self._lock = _get_file_lock(self._path)
 
         self._glob_patterns = self._make_glob_patterns(self._path)
+        self._retention_dir, self._retention_name_regex = self._make_fast_retention_matcher(
+            self._glob_patterns
+        )
         self._rotation_function = self._make_rotation_function(rotation)
         self._retention_function = self._make_retention_function(retention)
         self._compression_function = self._make_compression_function(compression)
@@ -279,13 +340,25 @@ class FileSink:
     def _should_rotate_size(self, msg_bytes):
         return self._file_size > 0 and (self._file_size + msg_bytes > self._size_limit)
 
-    def _write_one_unlocked(self, message):
+    def _sync_file_size(self):
+        if self._size_limit is None or self._file is None:
+            return
+        try:
+            self._file_size = os.fstat(self._file.fileno()).st_size
+        except OSError:
+            try:
+                self._file.seek(0, 2)
+                self._file_size = self._file.tell()
+            except OSError:
+                pass
+
+    def _write_one_unlocked(self, message, *, _skip_watch=False):
         if self._file is None:
             path = self._create_path()
             self._create_dirs(path)
             self._create_file(path)
 
-        if self._watch:
+        if self._watch and not _skip_watch:
             self._reopen_if_needed()
 
         if (
@@ -301,7 +374,11 @@ class FileSink:
                     if self._file is None:
                         raise
                     post_rotate_error = exc
-            self._file.write(message)
+            try:
+                self._file.write(message)
+            except OSError:
+                self._sync_file_size()
+                raise
             self._file_size += msg_bytes
             if post_rotate_error is not None:
                 raise post_rotate_error
@@ -316,7 +393,11 @@ class FileSink:
                     raise
                 post_rotate_error = exc
 
-        self._file.write(message)
+        try:
+            self._file.write(message)
+        except OSError:
+            self._sync_file_size()
+            raise
         if self._size_limit is not None:
             self._file_size += self._message_byte_len(message)
         if post_rotate_error is not None:
@@ -325,6 +406,14 @@ class FileSink:
     def write(self, message):
         with self._lock:
             self._write_one_unlocked(message)
+
+    def _batch_under_time_limit(self, messages, rot_time):
+        limit = rot_time._limit
+        if limit is None:
+            return False
+        if limit.tzinfo is None:
+            return all(m.record["time"].replace(tzinfo=None) < limit for m in messages)
+        return all(m.record["time"] < limit for m in messages)
 
     def write_batch(self, messages):
         """Write multiple formatted messages under one file lock."""
@@ -347,23 +436,43 @@ class FileSink:
                 self._size_limit is not None
                 and self._rotation_function is self._fast_rotation_fn
             ):
-                if self._is_utf8 and all(m.isascii() for m in messages):
-                    total_bytes = sum(len(m) for m in messages)
-                    if self._file_size + total_bytes <= self._size_limit:
-                        self._file.write("".join(messages))
-                        self._file_size += total_bytes
-                        return
+                combined = "".join(messages)
+                if self._is_utf8 and combined.isascii():
+                    total_bytes = len(combined)
                 else:
-                    byte_lens = [self._message_byte_len(m) for m in messages]
-                    total_bytes = sum(byte_lens)
-                    if self._file_size + total_bytes <= self._size_limit:
-                        self._file.write("".join(messages))
-                        self._file_size += total_bytes
-                        return
+                    total_bytes = len(combined.encode(self.encoding, errors="replace"))
+                if self._file_size + total_bytes <= self._size_limit:
+                    try:
+                        self._file.write(combined)
+                    except OSError:
+                        self._sync_file_size()
+                        raise
+                    self._file_size += total_bytes
+                    return
 
-            for idx, message in enumerate(messages):
+            start_idx = 0
+            if isinstance(self._rotation_function, Rotation.RotationTime):
+                rot_time = self._rotation_function
+                if rot_time._limit is None:
+                    try:
+                        self._write_one_unlocked(messages[0], _skip_watch=True)
+                    except Exception as exc:
+                        try:
+                            exc._batch_index = 0
+                        except Exception:
+                            pass
+                        raise
+                    start_idx = 1
+                    if start_idx >= len(messages):
+                        return
+                remaining = messages[start_idx:] if start_idx else messages
+                if self._batch_under_time_limit(remaining, rot_time):
+                    self._file.write("".join(remaining))
+                    return
+
+            for idx in range(start_idx, len(messages)):
                 try:
-                    self._write_one_unlocked(message)
+                    self._write_one_unlocked(messages[idx], _skip_watch=True)
                 except Exception as exc:
                     try:
                         exc._batch_index = idx
@@ -378,6 +487,42 @@ class FileSink:
 
             self._terminate_file(is_rotating=False)
         self._drain_bg_worker()
+
+    def _discard_after_fork(self):
+        """Close inherited parent FD in a forked child without flushing parent buffers."""
+        file_obj = self._file
+        self._file = None
+        self._file_path = None
+        self._file_size = 0
+        self._file_dev = -1
+        self._file_ino = -1
+        self._bg_error_callback = None
+        self._bg_thread = None
+        self._bg_queue = collections.deque()
+        self._bg_stopped = True
+        if file_obj is not None:
+            try:
+                fd = file_obj.fileno()
+            except Exception:
+                fd = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                # Immediately mark the Python wrapper closed while fd is not yet reused
+                # so later GC cannot close a recycled file descriptor.
+                try:
+                    file_obj.close()
+                except Exception:
+                    pass
+
+    @property
+    def pending_compressions(self):
+        if not self._async_compression or self._bg_pid != os.getpid():
+            return 0
+        with self._bg_lock:
+            return sum(1 for item in self._bg_queue if item is not None)
 
     def tasks_to_complete(self):
         return []
@@ -450,11 +595,16 @@ class FileSink:
             self._create_dirs(new_path)
 
             if new_path == old_path:
-                creation_time = get_ctime(old_path)
-                root, ext = os.path.splitext(old_path)
-                renamed_path = generate_rename_path(root, ext, creation_time)
-                os.rename(old_path, renamed_path)
-                old_path = renamed_path
+                try:
+                    creation_time = get_ctime(old_path)
+                    root, ext = os.path.splitext(old_path)
+                    renamed_path = generate_rename_path(root, ext, creation_time)
+                    os.rename(old_path, renamed_path)
+                    old_path = renamed_path
+                except FileNotFoundError:
+                    # External rotator (e.g. logrotate) already moved/removed old_path;
+                    # still open the fresh active file so the triggering record is not lost.
+                    old_path = None
 
             self._create_file(new_path)
             set_ctime(new_path, datetime.datetime.now().timestamp())
@@ -470,6 +620,57 @@ class FileSink:
                     return
             self._run_post_rotation(old_path, new_path, is_rotating)
 
+    @staticmethod
+    def _make_fast_retention_matcher(glob_patterns):
+        if not glob_patterns:
+            return None, None
+        dirs = {os.path.dirname(p) for p in glob_patterns}
+        if len(dirs) != 1:
+            return None, None
+        single_dir = next(iter(dirs))
+        if not single_dir or glob.has_magic(single_dir):
+            return None, None
+        # Only use single-scandir fast path when no pattern escapes magic characters
+        # in the directory path; glob.escape wraps magic chars in [...], so has_magic()
+        # already safely falls back to glob.glob() for directory paths containing *?[.
+        name_regexes = [
+            fnmatch.translate(os.path.normcase(os.path.basename(p))) for p in glob_patterns
+        ]
+        combined = re.compile("|".join("(?:%s)" % r for r in name_regexes))
+        return single_dir, combined
+
+    def _collect_retention_logs(self, new_path, is_rotating):
+        if self._retention_dir is not None and self._retention_name_regex is not None:
+            logs = []
+            matcher = self._retention_name_regex.match
+            normcase = os.path.normcase
+            try:
+                with os.scandir(self._retention_dir) as entries:
+                    for entry in entries:
+                        if not matcher(normcase(entry.name)):
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        if is_rotating and os.path.abspath(entry.path) == new_path:
+                            continue
+                        logs.append(entry.path)
+            except OSError:
+                return []
+            return logs
+
+        return list(
+            {
+                file
+                for pattern in self._glob_patterns
+                for file in glob.glob(pattern)
+                if os.path.isfile(file)
+                and (not is_rotating or os.path.abspath(file) != new_path)
+            }
+        )
+
     def _run_post_rotation(self, old_path, new_path, is_rotating):
         compression_error = None
         if self._compression_function is not None and old_path is not None:
@@ -479,17 +680,21 @@ class FileSink:
                 compression_error = exc
 
         if self._retention_function is not None:
-            logs = {
-                file
-                for pattern in self._glob_patterns
-                for file in glob.glob(pattern)
-                if os.path.isfile(file)
-                and (not is_rotating or os.path.abspath(file) != new_path)
-            }
-            self._retention_function(list(logs))
+            logs = self._collect_retention_logs(new_path, is_rotating)
+            self._retention_function(logs)
 
         if compression_error is not None:
             raise compression_error
+
+    def _notify_bg_error(self, exc):
+        callback = self._bg_error_callback
+        if isinstance(callback, weakref.ReferenceType):
+            callback = callback()
+        if callback is not None:
+            try:
+                callback(exc)
+            except Exception:
+                pass
 
     def _bg_worker(self, queue_obj, cond_obj):
         while True:
@@ -503,12 +708,7 @@ class FileSink:
             try:
                 self._run_post_rotation(old_path, new_path, is_rotating)
             except Exception as exc:
-                callback = self._bg_error_callback
-                if callback is not None:
-                    try:
-                        callback(exc)
-                    except Exception:
-                        pass
+                self._notify_bg_error(exc)
 
     def _enqueue_post_rotation(self, old_path, new_path, is_rotating):
         pid = os.getpid()
@@ -562,12 +762,7 @@ class FileSink:
             try:
                 self._run_post_rotation(old_path, new_path, is_rotating)
             except Exception as exc:
-                callback = self._bg_error_callback
-                if callback is not None:
-                    try:
-                        callback(exc)
-                    except Exception:
-                        pass
+                self._notify_bg_error(exc)
 
     @staticmethod
     def _make_glob_patterns(path):
@@ -604,7 +799,7 @@ class FileSink:
                 if time is None:
                     time = datetime.time(0, 0, 0)
                 step_forward = partial(Rotation.forward_weekday, weekday=day)
-                return Rotation.RotationTime(step_forward, time)
+                return Rotation.RotationTime(step_forward, time, weekday=day)
             raise ValueError("Cannot parse rotation from: '%s'" % rotation)
         if isinstance(rotation, bool):
             raise ValueError("Invalid rotation: boolean values are not supported")
@@ -650,11 +845,9 @@ class FileSink:
             ext = compression.strip().lstrip(".")
 
             if ext == "gz":
-                import gzip
+                import gzip  # noqa: F401 - ensure stdlib gzip is available upfront
 
-                compress = partial(
-                    Compression.copy_compress, opener=gzip.open, mode="wb", compresslevel=6
-                )
+                compress = partial(Compression.gzip_compress, compresslevel=6)
             elif ext == "bz2":
                 import bz2
 
@@ -678,7 +871,7 @@ class FileSink:
 
                 compress = partial(Compression.add_compress, opener=tarfile.open, mode="w:")
             elif ext == "tar.gz":
-                import gzip
+                import gzip  # noqa: F401
                 import tarfile
 
                 compress = partial(Compression.add_compress, opener=tarfile.open, mode="w:gz")

@@ -3,7 +3,7 @@ import inspect
 import logging
 
 from ._asyncio_loop import get_running_loop, get_task_loop
-from ._locks_machinery import create_handler_lock
+from ._locks_machinery import create_leaf_lock
 
 
 class StreamSink:
@@ -15,6 +15,13 @@ class StreamSink:
 
     def write(self, message):
         self._stream.write(message)
+        if self._flushable:
+            self._stream.flush()
+
+    def write_batch(self, messages):
+        if not messages:
+            return
+        self._stream.write("".join(messages))
         if self._flushable:
             self._stream.flush()
 
@@ -64,7 +71,7 @@ class AsyncSink:
         self._function = function
         self._loop = loop
         self._error_interceptor = error_interceptor
-        self._lock = create_handler_lock()
+        self._lock = create_leaf_lock()
         self._tasks = set()
         self._pending_by_loop = {}
         self._stopped = False
@@ -207,7 +214,7 @@ class AsyncSink:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._tasks = set()
-        self._lock = create_handler_lock()
+        self._lock = create_leaf_lock()
         self._pending_by_loop = {}
 
 

@@ -306,7 +306,15 @@ def setup_signal_handlers(logger) -> None:
                     except Exception:
                         pass
             finally:
-                owner._signal_cleanup_event.set()
+                worker = getattr(owner, "_signal_cleanup_thread", None)
+                if worker is not None and worker.is_alive():
+                    owner._signal_cleanup_event.set()
+                elif previous == signal.SIG_DFL and frame is not None:
+                    owner._signal_cleanup_default_signal = None
+                    try:
+                        os.kill(os.getpid(), signum)
+                    except OSError:
+                        pass
             return
 
         if callable(previous):

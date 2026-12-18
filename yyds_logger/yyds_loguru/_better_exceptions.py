@@ -13,11 +13,11 @@ import traceback
 if sys.version_info >= (3, 11):
 
     def is_exception_group(exc):
-        return isinstance(exc, ExceptionGroup)
+        return isinstance(exc, BaseExceptionGroup)
 
 else:
     try:
-        from exceptiongroup import ExceptionGroup
+        from exceptiongroup import BaseExceptionGroup
     except ImportError:
 
         def is_exception_group(exc):
@@ -26,7 +26,7 @@ else:
     else:
 
         def is_exception_group(exc):
-            return isinstance(exc, ExceptionGroup)
+            return isinstance(exc, BaseExceptionGroup)
 
 
 class SyntaxHighlighter:
@@ -171,7 +171,7 @@ class ExceptionFormatter:
         schemes = sysconfig.get_scheme_names()
         names = ["stdlib", "platstdlib", "platlib", "purelib"]
         paths = {sysconfig.get_path(name, scheme) for scheme in schemes for name in names}
-        return [os.path.abspath(path).lower() + os.sep for path in paths if path in sys.path]
+        return [os.path.abspath(path).lower() + os.sep for path in paths if path and path in sys.path]
 
     @staticmethod
     def _indent(text, count, *, prefix="| "):
@@ -386,6 +386,29 @@ class ExceptionFormatter:
 
             yield frame
 
+    @staticmethod
+    def _format_exception_only_fallback(exc_type, exc_value):
+        if exc_type is None:
+            type_str = "None"
+        else:
+            module = getattr(exc_type, "__module__", None)
+            qualname = getattr(
+                exc_type, "__qualname__", getattr(exc_type, "__name__", str(exc_type))
+            )
+            if module not in (None, "builtins", "__main__"):
+                type_str = "%s.%s" % (module, qualname)
+            else:
+                type_str = qualname
+        if exc_value is None:
+            return ["%s\n" % type_str]
+        try:
+            value_str = str(exc_value)
+        except Exception:
+            value_str = "<unprintable %s object>" % type(exc_value).__name__
+        if value_str:
+            return ["%s: %s\n" % (type_str, value_str)]
+        return ["%s\n" % type_str]
+
     def _format_exception(
         self,
         value,
@@ -408,11 +431,14 @@ class ExceptionFormatter:
 
         seen.add(id(exc_value))
 
-        if exc_value:
-            if exc_value.__cause__ is not None and id(exc_value.__cause__) not in seen:
+        if exc_value is not None:
+            cause_exc = getattr(exc_value, "__cause__", None)
+            context_exc = getattr(exc_value, "__context__", None)
+            suppress_context = getattr(exc_value, "__suppress_context__", False)
+            if cause_exc is not None and id(cause_exc) not in seen:
                 yield from self._format_exception(
-                    exc_value.__cause__,
-                    exc_value.__cause__.__traceback__,
+                    cause_exc,
+                    getattr(cause_exc, "__traceback__", None),
                     seen=seen,
                     group_nesting=group_nesting,
                 )
@@ -425,13 +451,13 @@ class ExceptionFormatter:
                     yield from self._indent("\n" + cause + "\n\n", group_nesting)
 
             elif (
-                exc_value.__context__ is not None
-                and id(exc_value.__context__) not in seen
-                and not exc_value.__suppress_context__
+                context_exc is not None
+                and id(context_exc) not in seen
+                and not suppress_context
             ):
                 yield from self._format_exception(
-                    exc_value.__context__,
-                    exc_value.__context__.__traceback__,
+                    context_exc,
+                    getattr(context_exc, "__traceback__", None),
                     seen=seen,
                     group_nesting=group_nesting,
                 )
@@ -465,16 +491,12 @@ class ExceptionFormatter:
             exc_traceback, is_first, limit=traceback_limit, from_decorator=from_decorator
         )
         if exc_value is None and exc_type is not None and exc_type is not type(None):
-            module = getattr(exc_type, "__module__", None)
-            qualname = getattr(
-                exc_type, "__qualname__", getattr(exc_type, "__name__", str(exc_type))
-            )
-            if module not in (None, "builtins", "__main__"):
-                exception_only = ["%s.%s\n" % (module, qualname)]
-            else:
-                exception_only = ["%s\n" % qualname]
+            exception_only = self._format_exception_only_fallback(exc_type, None)
         else:
-            exception_only = traceback.format_exception_only(exc_type, exc_value)
+            try:
+                exception_only = traceback.format_exception_only(exc_type, exc_value)
+            except Exception:
+                exception_only = self._format_exception_only_fallback(exc_type, exc_value)
 
         # Determining the correct index for the "Exception: message" part in the formatted exception
         # is challenging. This is because it might be preceded by multiple lines specific to
@@ -499,7 +521,11 @@ class ExceptionFormatter:
                     error_message = self._theme["exception_type"].format(error_message)
 
             if self._diagnose and frames:
-                if exc_type is not None and issubclass(exc_type, AssertionError) and final_source:
+                if (
+                    isinstance(exc_type, type)
+                    and issubclass(exc_type, AssertionError)
+                    and final_source
+                ):
                     try:
                         has_exc_text = bool(str(exc_value)) if exc_value is not None else False
                     except Exception:

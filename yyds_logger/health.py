@@ -7,9 +7,22 @@ import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from .i18n import get_message
+
+_LOG_FILE_SUFFIXES = (
+    ".log",
+    ".log.gz",
+    ".log.zip",
+    ".log.tar",
+    ".log.bz2",
+    ".log.xz",
+    ".log.lzma",
+    ".log.tar.gz",
+    ".log.tar.bz2",
+    ".log.tar.xz",
+)
 
 try:
     import psutil
@@ -63,7 +76,7 @@ class LogHealthChecker:
             except Exception:
                 pass
 
-    def check_health(self, log_dir: str) -> Dict[str, Any]:
+    def check_health(self, log_dir: Union[str, os.PathLike]) -> Dict[str, Any]:
         """Return a stable health result for ``log_dir``."""
         checked_at = _now_iso()
         path = Path(log_dir)
@@ -106,12 +119,7 @@ class LogHealthChecker:
             with os.scandir(path) as entries:
                 for entry in entries:
                     name = entry.name
-                    if not (
-                        name.endswith(".log")
-                        or name.endswith(".log.gz")
-                        or name.endswith(".log.zip")
-                        or name.endswith(".log.tar")
-                    ):
+                    if not name.endswith(_LOG_FILE_SUFFIXES):
                         continue
                     try:
                         if not entry.is_file():

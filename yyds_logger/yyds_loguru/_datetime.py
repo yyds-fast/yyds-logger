@@ -2,7 +2,7 @@ import re
 from calendar import day_abbr, day_name, month_abbr, month_name
 from datetime import datetime as datetime_
 from datetime import timedelta, timezone
-from functools import lru_cache, partial
+from functools import partial
 import time as _time
 from time import localtime, strftime, time
 
@@ -62,13 +62,28 @@ def _format_timezone(tzinfo, *, sep):
     return z
 
 
-@lru_cache(maxsize=32)
-def _compile_format(spec):
-    if spec == "YYYY-MM-DD HH:mm:ss.SSS":
-        return _default_datetime_formatter
-    if spec == "YYYY-MM-DD HH:mm:ss":
-        return _short_datetime_formatter
+_COMPILED_FORMAT_CACHE = {}
 
+
+def _compile_format(spec):
+    cached = _COMPILED_FORMAT_CACHE.get(spec)
+    if cached is not None:
+        return cached
+
+    if spec == "YYYY-MM-DD HH:mm:ss.SSS":
+        compiled = _default_datetime_formatter
+    elif spec == "YYYY-MM-DD HH:mm:ss":
+        compiled = _short_datetime_formatter
+    else:
+        compiled = _compile_format_uncached(spec)
+
+    if len(_COMPILED_FORMAT_CACHE) >= 64:
+        _COMPILED_FORMAT_CACHE.clear()
+    _COMPILED_FORMAT_CACHE[spec] = compiled
+    return compiled
+
+
+def _compile_format_uncached(spec):
     is_utc = spec.endswith("!UTC")
 
     if is_utc:
@@ -156,33 +171,53 @@ class datetime(datetime_):  # noqa: N801
 
 
 _TZ_CACHE = {}
-_LAST_TZ = (None, None, None)
+_LAST_NOW = (None, None, None, 0, 0, 0, 0, 0, 0)
+
+
+def _resolve_tzinfo(local, sec):
+    try:
+        seconds = local.tm_gmtoff
+        zone = local.tm_zone
+    except AttributeError:
+        # Workaround for Python 3.5.
+        utc_naive = datetime_.fromtimestamp(sec, tz=timezone.utc).replace(tzinfo=None)
+        offset = datetime_.fromtimestamp(sec) - utc_naive
+        seconds = offset.total_seconds()
+        zone = strftime("%Z")
+
+    key = (seconds, zone)
+    tzinfo = _TZ_CACHE.get(key)
+    if tzinfo is None:
+        tzinfo = timezone(timedelta(seconds=seconds), zone)
+        _TZ_CACHE[key] = tzinfo
+    return tzinfo
 
 
 def aware_now():
-    global _LAST_TZ
+    global _LAST_NOW
     timestamp = time()
+    if timestamp < 0:
+        local = localtime(timestamp)
+        tzinfo = _resolve_tzinfo(local, timestamp)
+        return datetime.fromtimestamp(timestamp, tzinfo)
+
     sec = int(timestamp)
     tz_names = _time.tzname
-    cached_sec, cached_names, tzinfo = _LAST_TZ
+    cached_sec, cached_names, tzinfo, year, month, day, hour, minute, second = _LAST_NOW
     if sec != cached_sec or tz_names != cached_names or tzinfo is None:
-        local = localtime(timestamp)
+        local = localtime(sec)
+        tzinfo = _resolve_tzinfo(local, sec)
+        year = local.tm_year
+        month = local.tm_mon
+        day = local.tm_mday
+        hour = local.tm_hour
+        minute = local.tm_min
+        second = min(local.tm_sec, 59)
+        _LAST_NOW = (sec, tz_names, tzinfo, year, month, day, hour, minute, second)
 
-        try:
-            seconds = local.tm_gmtoff
-            zone = local.tm_zone
-        except AttributeError:
-            # Workaround for Python 3.5.
-            utc_naive = datetime_.fromtimestamp(timestamp, tz=timezone.utc).replace(tzinfo=None)
-            offset = datetime_.fromtimestamp(timestamp) - utc_naive
-            seconds = offset.total_seconds()
-            zone = strftime("%Z")
-
-        key = (seconds, zone)
-        tzinfo = _TZ_CACHE.get(key)
-        if tzinfo is None:
-            tzinfo = timezone(timedelta(seconds=seconds), zone)
-            _TZ_CACHE[key] = tzinfo
-        _LAST_TZ = (sec, tz_names, tzinfo)
-
-    return datetime.fromtimestamp(timestamp, tzinfo)
+    microsecond = int((timestamp - sec) * 1_000_000)
+    if microsecond >= 1_000_000:
+        microsecond = 999_999
+    elif microsecond < 0:
+        microsecond = 0
+    return datetime(year, month, day, hour, minute, second, microsecond, tzinfo)
