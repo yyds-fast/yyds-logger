@@ -850,96 +850,52 @@ class Logger:
         >>> stream_object = RandomStream(seed=12345, threshold=0.25)
         >>> logger.add(stream_object, level="INFO")
         """
-        with self._core.lock:
-            handler_id = self._core.handlers_count
-            self._core.handlers_count += 1
-
-        error_interceptor = ErrorInterceptor(catch, handler_id)
-
         if colorize is None and serialize:
             colorize = False
 
+        loop = None
         if isinstance(sink, (str, PathLike)):
-            path = sink
-            name = "'%s'" % path
-
-            if colorize is None:
-                colorize = False
-
-            wrapped_sink = FileSink(path, **kwargs)
-            kwargs = {}
-            encoding = wrapped_sink.encoding
+            sink_kind = "file"
             terminator = "\n"
             exception_prefix = ""
         elif hasattr(sink, "write") and callable(sink.write):
-            name = getattr(sink, "name", None) or repr(sink)
-
-            if colorize is None:
-                colorize = _colorama.should_colorize(sink)
-
-            if colorize is True and _colorama.should_wrap(sink):
-                stream = _colorama.wrap(sink)
-            else:
-                stream = sink
-
-            wrapped_sink = StreamSink(stream)
-            encoding = getattr(sink, "encoding", None)
+            sink_kind = "stream"
             terminator = "\n"
             exception_prefix = ""
         elif isinstance(sink, logging.Handler):
-            name = repr(sink)
-
-            if colorize is None:
-                colorize = False
-
-            wrapped_sink = StandardSink(sink)
-            encoding = getattr(sink, "encoding", None)
+            sink_kind = "standard"
             terminator = ""
             exception_prefix = "\n"
         elif iscoroutinefunction(sink) or iscoroutinefunction(
             getattr(sink, "__call__", None)  # noqa: B004
         ):
-            name = getattr(sink, "__name__", None) or repr(sink)
-
-            if colorize is None:
-                colorize = False
-
+            sink_kind = "async"
             loop = kwargs.pop("loop", None)
-
-            # The worker thread needs an event loop, it can't create a new one internally because it
-            # has to be accessible by the user while calling "complete()", instead we use the global
-            # one when the sink is added. If "enqueue=False" the event loop is dynamically retrieved
-            # at each logging call, which is much more convenient. However, coroutine can't access
-            # running loop in Python 3.5.2 and earlier versions, see python/asyncio#452.
-            if enqueue and loop is None:
-                try:
-                    loop = _asyncio_loop.get_running_loop()
-                except RuntimeError as e:
-                    raise ValueError(
-                        "An event loop is required to add a coroutine sink with `enqueue=True`, "
-                        "but none has been passed as argument and none is currently running."
-                    ) from e
-
-            coro = sink if iscoroutinefunction(sink) else sink.__call__
-            wrapped_sink = AsyncSink(coro, loop, error_interceptor)
-            encoding = "utf8"
             terminator = "\n"
             exception_prefix = ""
         elif callable(sink):
-            name = getattr(sink, "__name__", None) or repr(sink)
-
-            if colorize is None:
-                colorize = False
-
-            wrapped_sink = CallableSink(sink)
-            encoding = "utf8"
+            sink_kind = "callable"
             terminator = "\n"
             exception_prefix = ""
         else:
             raise TypeError("Cannot log to objects of type '%s'" % type(sink).__name__)
 
-        if kwargs:
+        if sink_kind != "file" and kwargs:
             raise TypeError("add() got an unexpected keyword argument '%s'" % next(iter(kwargs)))
+
+        if sink_kind == "async" and enqueue and loop is None:
+            # The worker thread needs an event loop, it can't create a new one internally because it
+            # has to be accessible by the user while calling "complete()", instead we use the global
+            # one when the sink is added. If "enqueue=False" the event loop is dynamically retrieved
+            # at each logging call, which is much more convenient. However, coroutine can't access
+            # running loop in Python 3.5.2 and earlier versions, see python/asyncio#452.
+            try:
+                loop = _asyncio_loop.get_running_loop()
+            except RuntimeError as e:
+                raise ValueError(
+                    "An event loop is required to add a coroutine sink with `enqueue=True`, "
+                    "but none has been passed as argument and none is currently running."
+                ) from e
 
         if filter is None:
             filter_func = None
@@ -1038,9 +994,6 @@ class Logger:
                 % type(format).__name__
             )
 
-        if not isinstance(encoding, str):
-            encoding = "ascii"
-
         if isinstance(context, str):
             context = get_context(context)
         elif context is not None and not isinstance(context, BaseContext):
@@ -1049,44 +1002,122 @@ class Logger:
                 "not: '%s'" % type(context).__name__
             )
 
+        Handler._validate_options(
+            enqueue=enqueue,
+            defer_format=defer_format,
+            queue_size=queue_size,
+            overflow_policy=overflow_policy,
+            queue_timeout=queue_timeout,
+            queue_backend=queue_backend,
+            shutdown_timeout=shutdown_timeout,
+            multiprocessing_context=context,
+        )
+
         with self._core.lock:
-            exception_formatter = ExceptionFormatter(
-                colorize=colorize,
-                encoding=encoding,
-                diagnose=diagnose,
-                backtrace=backtrace,
-                hidden_frames_filename=self.catch.__code__.co_filename,
-                prefix=exception_prefix,
-            )
+            handler_id = self._core.handlers_count
+            self._core.handlers_count += 1
 
-            handler = Handler(
-                name=name,
-                sink=wrapped_sink,
-                levelno=levelno,
-                formatter=formatter,
-                is_formatter_dynamic=is_formatter_dynamic,
-                filter_=filter_func,
-                colorize=colorize,
-                serialize=serialize,
-                defer_format=defer_format,
-                enqueue=enqueue,
-                queue_size=queue_size,
-                overflow_policy=overflow_policy,
-                queue_timeout=queue_timeout,
-                queue_backend=queue_backend,
-                shutdown_timeout=shutdown_timeout,
-                multiprocessing_context=context,
-                id_=handler_id,
-                error_interceptor=error_interceptor,
-                exception_formatter=exception_formatter,
-                levels_ansi_codes=self._core.levels_ansi_codes,
-            )
+        error_interceptor = ErrorInterceptor(catch, handler_id)
 
-            handlers = self._core.handlers.copy()
-            handlers[handler_id] = handler
+        if sink_kind == "file":
+            path = sink
+            name = "'%s'" % path
 
-            self._core.min_level = min(self._core.min_level, levelno)
-            self._core.handlers = handlers
+            if colorize is None:
+                colorize = False
+
+            wrapped_sink = FileSink(path, **kwargs)
+            encoding = wrapped_sink.encoding
+        elif sink_kind == "stream":
+            name = getattr(sink, "name", None) or repr(sink)
+
+            if colorize is None:
+                colorize = _colorama.should_colorize(sink)
+
+            if colorize is True and _colorama.should_wrap(sink):
+                stream = _colorama.wrap(sink)
+            else:
+                stream = sink
+
+            wrapped_sink = StreamSink(stream)
+            encoding = getattr(sink, "encoding", None)
+        elif sink_kind == "standard":
+            name = repr(sink)
+
+            if colorize is None:
+                colorize = False
+
+            wrapped_sink = StandardSink(sink)
+            encoding = getattr(sink, "encoding", None)
+        elif sink_kind == "async":
+            name = getattr(sink, "__name__", None) or repr(sink)
+
+            if colorize is None:
+                colorize = False
+
+            coro = sink if iscoroutinefunction(sink) else sink.__call__
+            wrapped_sink = AsyncSink(coro, loop, error_interceptor)
+            encoding = "utf8"
+        else:
+            name = getattr(sink, "__name__", None) or repr(sink)
+
+            if colorize is None:
+                colorize = False
+
+            wrapped_sink = CallableSink(sink)
+            encoding = "utf8"
+
+        if not isinstance(encoding, str):
+            encoding = "ascii"
+
+        try:
+            with self._core.lock:
+                exception_formatter = ExceptionFormatter(
+                    colorize=colorize,
+                    encoding=encoding,
+                    diagnose=diagnose,
+                    backtrace=backtrace,
+                    hidden_frames_filename=self.catch.__code__.co_filename,
+                    prefix=exception_prefix,
+                )
+
+                handler = Handler(
+                    name=name,
+                    sink=wrapped_sink,
+                    levelno=levelno,
+                    formatter=formatter,
+                    is_formatter_dynamic=is_formatter_dynamic,
+                    filter_=filter_func,
+                    colorize=colorize,
+                    serialize=serialize,
+                    defer_format=defer_format,
+                    enqueue=enqueue,
+                    queue_size=queue_size,
+                    overflow_policy=overflow_policy,
+                    queue_timeout=queue_timeout,
+                    queue_backend=queue_backend,
+                    shutdown_timeout=shutdown_timeout,
+                    multiprocessing_context=context,
+                    id_=handler_id,
+                    error_interceptor=error_interceptor,
+                    exception_formatter=exception_formatter,
+                    levels_ansi_codes=self._core.levels_ansi_codes,
+                )
+
+                handlers = self._core.handlers.copy()
+                handlers[handler_id] = handler
+
+                self._core.min_level = min(self._core.min_level, levelno)
+                self._core.handlers = handlers
+        except BaseException:
+            if isinstance(wrapped_sink, FileSink):
+                try:
+                    with wrapped_sink._lock:
+                        if wrapped_sink._file is not None:
+                            wrapped_sink._close_file()
+                except Exception:
+                    pass
+            raise
 
         return handler_id
 
@@ -1128,6 +1159,7 @@ class Logger:
                 handler_ids = [handler_id]
 
         deadline = None if timeout is None else monotonic() + max(0.0, float(timeout))
+        first_error = None
         for current_id in handler_ids:
             with self._core.lock:
                 if current_id not in self._core.handlers:
@@ -1141,10 +1173,16 @@ class Logger:
                 self._core.min_level = min(levelnos, default=float("inf"))
                 self._core.handlers = handlers
 
-            if deadline is None:
-                handler.stop()
-            else:
-                handler.stop(timeout=max(0.0, deadline - monotonic()))
+            try:
+                if deadline is None:
+                    handler.stop()
+                else:
+                    handler.stop(timeout=max(0.0, deadline - monotonic()))
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def complete(self, timeout=None):
         """Wait for the end of enqueued messages and asynchronous tasks scheduled by handlers.
@@ -2012,6 +2050,9 @@ class Logger:
             raise TypeError(
                 "Invalid cast, it should be a function or a dict, not: '%s'" % type(cast).__name__
             )
+
+        if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk <= 0:
+            raise ValueError("Invalid chunk size, it should be a positive integer")
 
         try:
             regex = re.compile(pattern)

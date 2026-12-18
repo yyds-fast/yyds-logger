@@ -1194,6 +1194,7 @@ class YydsLogger:
             new_file_path = os.path.abspath(
                 os.path.join(self.log_dir, f"{self._process_file_name}.log")
             )
+            escaped_new_file_path = os.path.abspath(self._escape_loguru_path(new_file_path))
             current_handlers = getattr(self.logger._core, "handlers", {})
             same_file_path = False
             if has_previous_config:
@@ -1201,7 +1202,10 @@ class YydsLogger:
                     old_handler = current_handlers.get(old_id)
                     sink = getattr(old_handler, "_sink", None)
                     sink_path = getattr(sink, "_path", None)
-                    if sink_path is not None and os.path.abspath(sink_path) == new_file_path:
+                    if sink_path is not None and os.path.abspath(sink_path) in {
+                        new_file_path,
+                        escaped_new_file_path,
+                    }:
                         same_file_path = True
                         break
             if same_file_path:
@@ -1729,6 +1733,11 @@ class YydsLogger:
         )
         return handler_id
     
+    @staticmethod
+    def _escape_loguru_path(path: str) -> str:
+        """Escape literal braces so FileSink does not parse dir/file names as templates."""
+        return path.replace("{", "{{").replace("}", "}}")
+
     def _add_file_handler(
         self,
         log_format: str,
@@ -1739,6 +1748,7 @@ class YydsLogger:
         """添加主日志文件处理器。"""
         kwargs = self._dynamic_level_kwargs(self.file_level)
         main_log_path = os.path.join(self.log_dir, f"{self._process_file_name}.log")
+        sink_path = self._escape_loguru_path(main_log_path)
         target = self.logger if target_logger is None else target_logger
         effective_rotation = (
             f"{self.max_size} MB" if self.rotation is None else self.rotation
@@ -1749,7 +1759,7 @@ class YydsLogger:
             else bool(self.async_compression)
         )
         handler_id = target.add(
-            main_log_path,
+            sink_path,
             format=log_format,
             rotation=effective_rotation,
             retention=self._archive_retention(main_log_path),
@@ -2431,7 +2441,6 @@ class YydsLogger:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         done_event = threading.Event()
-        self._shutdown_worker_done = done_event
         outcome: Dict[str, Any] = {}
 
         def _finish() -> None:
@@ -2455,7 +2464,12 @@ class YydsLogger:
             daemon=True,
             name="yyds-logger-shutdown",
         )
-        worker.start()
+        self._shutdown_worker_done = done_event
+        try:
+            worker.start()
+        except BaseException:
+            done_event.set()
+            raise
         if remaining is None:
             await future
         else:

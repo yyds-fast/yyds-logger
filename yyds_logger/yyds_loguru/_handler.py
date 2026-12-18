@@ -275,6 +275,50 @@ _DEFAULT_TIMEOUT = object()
 
 
 class Handler:
+    @staticmethod
+    def _validate_options(
+        *,
+        enqueue,
+        defer_format,
+        queue_size,
+        overflow_policy,
+        queue_timeout,
+        queue_backend,
+        shutdown_timeout,
+        multiprocessing_context,
+    ):
+        if queue_size is not None and (
+            isinstance(queue_size, bool)
+            or not isinstance(queue_size, int)
+            or queue_size <= 0
+        ):
+            raise TypeError("queue_size must be a positive integer or None")
+        overflow_policy_norm = str(overflow_policy).lower()
+        queue_backend_norm = str(queue_backend).lower()
+        if overflow_policy_norm not in {"block", "drop"}:
+            raise ValueError("overflow_policy must be 'block' or 'drop'")
+        if queue_timeout is not None and (
+            isinstance(queue_timeout, bool)
+            or not isinstance(queue_timeout, (int, float))
+            or queue_timeout < 0
+            or not math.isfinite(float(queue_timeout))
+        ):
+            raise ValueError("queue_timeout must be a finite non-negative number")
+        if queue_backend_norm not in {"multiprocessing", "thread"}:
+            raise ValueError("queue_backend must be 'multiprocessing' or 'thread'")
+        if queue_backend_norm == "thread" and multiprocessing_context is not None:
+            raise ValueError("queue_backend='thread' cannot use a multiprocessing context")
+        if bool(defer_format) and (not enqueue or queue_backend_norm != "thread"):
+            raise ValueError("defer_format requires enqueue=True and queue_backend='thread'")
+        if shutdown_timeout is not None and (
+            isinstance(shutdown_timeout, bool)
+            or not isinstance(shutdown_timeout, (int, float))
+            or float(shutdown_timeout) <= 0
+            or not math.isfinite(float(shutdown_timeout))
+        ):
+            raise ValueError("shutdown_timeout must be > 0")
+        return overflow_policy_norm, queue_backend_norm
+
     def __init__(
         self,
         *,
@@ -309,39 +353,19 @@ class Handler:
         self._serialize = serialize
         self._defer_format = bool(defer_format)
         self._enqueue = enqueue
-        if queue_size is not None and (
-            isinstance(queue_size, bool)
-            or not isinstance(queue_size, int)
-            or queue_size <= 0
-        ):
-            raise TypeError("queue_size must be a positive integer or None")
+        self._overflow_policy, self._queue_backend = self._validate_options(
+            enqueue=enqueue,
+            defer_format=defer_format,
+            queue_size=queue_size,
+            overflow_policy=overflow_policy,
+            queue_timeout=queue_timeout,
+            queue_backend=queue_backend,
+            shutdown_timeout=shutdown_timeout,
+            multiprocessing_context=multiprocessing_context,
+        )
         self._queue_size = queue_size
-        self._overflow_policy = str(overflow_policy).lower()
         self._queue_timeout = queue_timeout
-        self._queue_backend = str(queue_backend).lower()
         self._shutdown_timeout = shutdown_timeout
-        if self._overflow_policy not in {"block", "drop"}:
-            raise ValueError("overflow_policy must be 'block' or 'drop'")
-        if self._queue_timeout is not None and (
-            isinstance(self._queue_timeout, bool)
-            or not isinstance(self._queue_timeout, (int, float))
-            or self._queue_timeout < 0
-            or not math.isfinite(float(self._queue_timeout))
-        ):
-            raise ValueError("queue_timeout must be a finite non-negative number")
-        if self._queue_backend not in {"multiprocessing", "thread"}:
-            raise ValueError("queue_backend must be 'multiprocessing' or 'thread'")
-        if self._queue_backend == "thread" and multiprocessing_context is not None:
-            raise ValueError("queue_backend='thread' cannot use a multiprocessing context")
-        if self._defer_format and (not self._enqueue or self._queue_backend != "thread"):
-            raise ValueError("defer_format requires enqueue=True and queue_backend='thread'")
-        if self._shutdown_timeout is not None and (
-            isinstance(self._shutdown_timeout, bool)
-            or not isinstance(self._shutdown_timeout, (int, float))
-            or float(self._shutdown_timeout) <= 0
-            or not math.isfinite(float(self._shutdown_timeout))
-        ):
-            raise ValueError("shutdown_timeout must be > 0")
         self._dropped_messages = 0
         self._serialization_errors = 0
         self._drop_reasons = {
@@ -745,6 +769,10 @@ class Handler:
         if self._owner_process_pid != os.getpid():
             with self._protected_lock():
                 self._stopped = True
+                sink = self._sink
+                if sink is not None and hasattr(sink, "_discard_after_fork"):
+                    self._sink = None
+                    sink._discard_after_fork()
             return
 
         if self._queue_backend == "thread":

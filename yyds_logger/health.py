@@ -124,12 +124,18 @@ class LogHealthChecker:
                     try:
                         if not entry.is_file():
                             continue
-                        log_files_count += 1
-                        total_size += entry.stat().st_size
+                        size = entry.stat().st_size
+                    except FileNotFoundError:
+                        # Concurrent rotation/compression/retention may remove a log file
+                        # between scandir() and stat(); do not report a false warning.
+                        continue
                     except OSError:
                         warnings.append(
                             get_message(self.language, "HEALTH_FILE_SIZE_FAILED", file=Path(entry.path))
                         )
+                    else:
+                        log_files_count += 1
+                        total_size += size
         except OSError as exc:
             errors.append(get_message(self.language, "HEALTH_DIR_READ_FAILED", error=exc))
 

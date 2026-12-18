@@ -4698,3 +4698,277 @@ def test_file_sink_bom_encoding_tracks_exact_file_size_across_rotations(tmp_path
             assert sink2._file_size == os.path.getsize(log_path2)
         finally:
             lg2.remove(hid2)
+
+
+def test_run_in_worker_thread_start_failure_does_not_deadlock_subsequent_shutdown(
+    tmp_path, monkeypatch
+):
+    async def scenario():
+        lg = YydsLogger(
+            "worker-start-fail",
+            log_dir=str(tmp_path),
+            console_level="OFF",
+            enqueue=True,
+            queue_backend="thread",
+            compression=None,
+            shutdown_timeout=1.0,
+        )
+        orig_start = threading.Thread.start
+        fail_once = [True]
+
+        def flaky_start(self):
+            if self.name == "yyds-logger-shutdown" and fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("can't start new thread")
+            return orig_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", flaky_start)
+        lg.info("before-flaky-flush")
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await lg.flush_async()
+
+        # Subsequent shutdown must succeed immediately rather than timing out on an unset event.
+        await lg.aclose()
+        assert lg._cleanup_state == "closed"
+
+    asyncio.run(scenario())
+    assert "before-flaky-flush" in (tmp_path / "worker-start-fail.log").read_text(encoding="utf-8")
+
+
+def test_logger_add_invalid_options_never_leaks_fd_or_creates_empty_file(tmp_path, monkeypatch):
+    import gc
+    import warnings
+    from yyds_logger.yyds_loguru import create_logger
+    from yyds_logger.yyds_loguru._handler import Handler
+
+    lg = create_logger(register_atexit=False)
+    leaked_path = tmp_path / "should_not_exist.log"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for bad_kwargs in (
+            {"level": "NONEXISTENT_LEVEL"},
+            {"format": "<badtag>{message}"},
+            {"defer_format": True, "enqueue": False},
+            {"overflow_policy": "invalid"},
+            {"queue_size": 0},
+        ):
+            with pytest.raises((ValueError, TypeError)):
+                lg.add(str(leaked_path), **bad_kwargs)
+        assert not leaked_path.exists()
+
+        # Simulate a late failure inside Handler.__init__ after FileSink has opened the file.
+        late_path = tmp_path / "late_fail.log"
+        orig_init = Handler.__init__
+
+        def fail_handler_init(self, *args, **kwargs):
+            raise RuntimeError("simulated late handler init failure")
+
+        monkeypatch.setattr(Handler, "__init__", fail_handler_init)
+        try:
+            with pytest.raises(RuntimeError, match="simulated late handler init failure"):
+                lg.add(str(late_path))
+        finally:
+            monkeypatch.setattr(Handler, "__init__", orig_init)
+
+        gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert resource_warnings == []
+
+
+def test_yyds_logger_supports_braces_in_log_dir_and_file_name_including_reconfigure_and_rotation(
+    tmp_path,
+):
+    brace_dir = tmp_path / "env{prod}"
+    lg = YydsLogger(
+        "app{1}",
+        log_dir=str(brace_dir),
+        rotation="120 B",
+        retention="1 day",
+        compression="gz",
+        async_compression=False,
+        console_level="OFF",
+        enqueue=False,
+    )
+    try:
+        for i in range(6):
+            lg.info("brace-entry-%d-" % i + "x" * 60)
+        lg.reconfigure(file_level="DEBUG")
+        lg.debug("after-brace-reconfigure")
+    finally:
+        lg.cleanup()
+
+    log_file = brace_dir / "app{1}.log"
+    assert log_file.exists()
+    assert "after-brace-reconfigure" in log_file.read_text(encoding="utf-8")
+    assert any(p.name.endswith(".gz") for p in brace_dir.iterdir())
+
+
+def test_syntax_highlighter_handles_indentation_error_surrogates_and_templates():
+    from yyds_logger.yyds_loguru._better_exceptions import SyntaxHighlighter
+
+    sh = SyntaxHighlighter()
+    for bad_src in ("  x = 1\n y = 2", "    x = 1\n  y = 2", "x = '\ud800'"):
+        out = sh.highlight(bad_src)
+        assert isinstance(out, str)
+
+
+def test_get_ctime_falls_back_on_corrupted_xattr(tmp_path):
+    from yyds_logger.yyds_loguru._ctime_functions import get_ctime
+
+    f = tmp_path / "corrupt_xattr.log"
+    f.write_text("hi", encoding="utf-8")
+    if hasattr(os, "setxattr"):
+        try:
+            os.setxattr(str(f), b"user.loguru_crtime", b"corrupted")
+        except OSError:
+            pytest.skip("Filesystem does not support user xattrs")
+    ctime = get_ctime(str(f))
+    assert isinstance(ctime, float) and ctime > 0
+
+
+def test_logger_parse_rejects_non_positive_chunk_and_remove_all_stops_remaining_handlers():
+    from yyds_logger.yyds_loguru import create_logger
+
+    lg = create_logger(register_atexit=False)
+    for bad_chunk in (0, -1, False, True):
+        with pytest.raises(ValueError, match="chunk"):
+            list(lg.parse(io.StringIO("a\n"), r"(?P<v>a)", chunk=bad_chunk))
+
+    stopped = []
+
+    class FailingStopStream:
+        def write(self, msg):
+            pass
+
+        def stop(self):
+            stopped.append("first")
+            raise RuntimeError("first-stop-failed")
+
+    class GoodStopStream:
+        def write(self, msg):
+            pass
+
+        def stop(self):
+            stopped.append("second")
+
+    lg.add(FailingStopStream(), format="{message}")
+    lg.add(GoodStopStream(), format="{message}")
+    with pytest.raises(RuntimeError, match="first-stop-failed"):
+        lg.remove()
+    assert stopped == ["first", "second"]
+    assert lg._core.handlers == {}
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fork") or not os.path.isdir("/proc/self/fd"),
+    reason="POSIX fork and /proc/self/fd required",
+)
+def test_fork_child_cleanup_closes_inherited_file_fd_without_process_isolation(tmp_path):
+    repo_root = str(Path(__file__).resolve().parents[1])
+    log_path = tmp_path / "fork_nopid.log"
+    code = f"""
+import os
+from yyds_logger import YydsLogger
+
+def open_log_fds(target):
+    target = os.path.abspath(target)
+    found = []
+    for fd_name in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink(f"/proc/self/fd/{{fd_name}}") == target:
+                found.append(int(fd_name))
+        except OSError:
+            pass
+    return found
+
+lg = YydsLogger(
+    "fork_nopid",
+    log_dir={str(tmp_path)!r},
+    process_isolation=False,
+    console_level="OFF",
+    enqueue=True,
+    queue_backend="thread",
+    compression=None,
+)
+lg.info("parent-entry")
+lg.flush()
+pid = os.fork()
+if pid == 0:
+    before = open_log_fds({str(log_path)!r})
+    assert before, "expected inherited parent log fd before cleanup"
+    lg.cleanup()
+    after = open_log_fds({str(log_path)!r})
+    assert after == [], f"leaked inherited log fd after cleanup: {{after}}"
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+lg.cleanup()
+"""
+    env = {**os.environ, "PYTHONPATH": repo_root}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "parent-entry" in log_path.read_text(encoding="utf-8")
+
+
+def test_health_checker_ignores_concurrent_enoent_and_warns_on_permission_error(
+    tmp_path, monkeypatch
+):
+    ghost = tmp_path / "ghost.log"
+    denied = tmp_path / "denied.log"
+    alive = tmp_path / "alive.log"
+    ghost.write_text("gone", encoding="utf-8")
+    denied.write_text("locked", encoding="utf-8")
+    alive.write_text("ok-data", encoding="utf-8")
+
+    orig_scandir = os.scandir
+
+    class FakeEntry:
+        def __init__(self, real):
+            self._real = real
+            self.name = real.name
+            self.path = real.path
+
+        def is_file(self, **kwargs):
+            return True
+
+        def stat(self, **kwargs):
+            if self.name == "ghost.log":
+                raise FileNotFoundError(self.path)
+            if self.name == "denied.log":
+                raise PermissionError(self.path)
+            return self._real.stat(**kwargs)
+
+    class FakeScandirCtx:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return [FakeEntry(e) for e in self._inner.__enter__()]
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(os, "scandir", lambda p: FakeScandirCtx(orig_scandir(p)))
+    checker = LogHealthChecker(language="en")
+
+    # 1. With denied.log present: ghost.log is silently skipped (not counted, not warned),
+    #    denied.log produces one warning (and is not counted), alive.log is counted.
+    res = checker.check_health(tmp_path)
+    assert res["metrics"]["log_files_count"] == 1
+    assert res["status"] == "warning"
+    assert len(res["warnings"]) == 1
+    assert "denied.log" in res["warnings"][0]
+
+    # 2. Removing denied.log leaves only ghost.log (ENOENT race) + alive.log -> healthy!
+    denied.unlink()
+    res2 = checker.check_health(tmp_path)
+    assert res2["metrics"]["log_files_count"] == 1
+    assert res2["status"] == "healthy"
+    assert res2["warnings"] == []

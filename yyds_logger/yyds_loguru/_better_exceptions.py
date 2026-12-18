@@ -49,14 +49,27 @@ class SyntaxHighlighter:
     _constants = frozenset({"True", "False", "None"})
     _punctuation = frozenset({"(", ")", "[", "]", "{", "}", ":", ",", ";"})
 
-    if sys.version_info >= (3, 12):
+    if sys.version_info >= (3, 14):
+        _strings = frozenset(
+            {
+                tokenize.STRING,
+                tokenize.FSTRING_START,
+                tokenize.FSTRING_MIDDLE,
+                tokenize.FSTRING_END,
+                tokenize.TSTRING_START,
+                tokenize.TSTRING_MIDDLE,
+                tokenize.TSTRING_END,
+            }
+        )
+        _template_middles = frozenset({tokenize.FSTRING_MIDDLE, tokenize.TSTRING_MIDDLE})
+    elif sys.version_info >= (3, 12):
         _strings = frozenset(
             {tokenize.STRING, tokenize.FSTRING_START, tokenize.FSTRING_MIDDLE, tokenize.FSTRING_END}
         )
-        _fstring_middle = tokenize.FSTRING_MIDDLE
+        _template_middles = frozenset({tokenize.FSTRING_MIDDLE})
     else:
         _strings = frozenset({tokenize.STRING})
-        _fstring_middle = None
+        _template_middles = frozenset()
 
     def __init__(self, style=None):
         self._style = style or dict(self._default_style)
@@ -69,9 +82,10 @@ class SyntaxHighlighter:
         for token in self.tokenize(source):
             type_, string, (start_row, start_column), (_, end_column), line = token
 
-            if type_ == self._fstring_middle:
-                # When an f-string contains "{{" or "}}", they appear as "{" or "}" in the "string"
-                # attribute of the token. However, they do not count in the column position.
+            if type_ in self._template_middles:
+                # When an f-string or t-string contains "{{" or "}}", they appear as "{" or "}" in
+                # the "string" attribute of the token. However, they do not count in the column
+                # position.
                 end_column += string.count("{") + string.count("}")
 
             if type_ == tokenize.NAME:
@@ -114,12 +128,12 @@ class SyntaxHighlighter:
     @staticmethod
     def tokenize(source):
         # Worth reading: https://www.asmeurer.com/brown-water-python/
-        source = source.encode("utf-8")
+        source = source.encode("utf-8", errors="replace")
         source = io.BytesIO(source)
 
         try:
             yield from tokenize.tokenize(source.readline)
-        except tokenize.TokenError:
+        except (tokenize.TokenError, IndentationError):
             return
 
 
