@@ -386,6 +386,7 @@ class Handler:
         self._last_error = None
         self._flush_state_lock = create_leaf_lock()
         self._flush_seq = 0
+        self._local_flush_active = False
         self._enqueue_state_lock = create_leaf_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0
@@ -600,6 +601,7 @@ class Handler:
             self._confirmation_lock = threading.Lock()
             self._flush_state_lock = create_leaf_lock()
             self._flush_seq = 0
+            self._local_flush_active = False
             self._writer_exited = False
             self._queue_stop_sent = False
             self._queue_close_called = False
@@ -822,21 +824,33 @@ class Handler:
                         raise RuntimeError(
                             "Loguru handler #%d writer thread is not alive" % self._id
                         )
-                self._flush_seq += 1
-                seq = self._flush_seq
+                    self._flush_seq += 1
+                    seq = self._flush_seq
+                    self._local_flush_active = True
+                else:
+                    seq = None
                 self._confirmation_event.clear()
+            confirmed = False
+            writer_exited = False
             try:
-                self._put_control((_FLUSH_MARKER, seq), timeout=self._remaining(deadline))
-            except RuntimeError:
-                if self._stopped:
-                    return
-                raise RuntimeError(
-                    "Loguru handler #%d writer thread is not alive" % self._id
-                ) from None
-            confirmed = self._confirmation_event.wait(timeout=self._remaining(deadline))
-            with self._flush_state_lock:
-                writer_exited = self._writer_exited
-                self._confirmation_event.clear()
+                try:
+                    self._put_control((_FLUSH_MARKER, seq), timeout=self._remaining(deadline))
+                except RuntimeError:
+                    if self._stopped:
+                        return
+                    raise RuntimeError(
+                        "Loguru handler #%d writer thread is not alive" % self._id
+                    ) from None
+                confirmed = self._confirmation_event.wait(timeout=self._remaining(deadline))
+                with self._flush_state_lock:
+                    writer_exited = self._writer_exited
+                    self._confirmation_event.clear()
+            finally:
+                if is_local_owner:
+                    with self._flush_state_lock:
+                        self._local_flush_active = False
+                        if not confirmed:
+                            self._flush_seq += 1
             if is_local_owner and writer_exited:
                 if self._stopped:
                     return
@@ -1141,7 +1155,10 @@ class Handler:
 
     def _ack_flush(self, seq=None):
         with self._flush_state_lock:
-            if seq is None or seq >= self._flush_seq:
+            if seq is None:
+                if not self._local_flush_active:
+                    self._confirmation_event.set()
+            elif seq >= self._flush_seq:
                 self._confirmation_event.set()
 
     def _queued_writer(self):
@@ -1247,6 +1264,7 @@ class Handler:
         state["_lock_acquired"] = None
         state["_counter_lock"] = None
         state["_flush_state_lock"] = None
+        state["_local_flush_active"] = False
         state["_enqueue_state_lock"] = None
         state["_enqueue_drained_cond"] = None
         state["_active_enqueues"] = 0
@@ -1277,6 +1295,7 @@ class Handler:
         self._lock_acquired = threading.local()
         self._counter_lock = create_leaf_lock()
         self._flush_state_lock = create_leaf_lock()
+        self._local_flush_active = False
         self._enqueue_state_lock = create_leaf_lock()
         self._enqueue_drained_cond = threading.Condition(self._enqueue_state_lock)
         self._active_enqueues = 0

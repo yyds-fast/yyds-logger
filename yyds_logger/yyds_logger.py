@@ -1646,14 +1646,27 @@ class YydsLogger:
         )
         expiry_seconds = duration.total_seconds()
 
+        file_prefix = f"{self.file_name}."
+
         def retain_archives(logs) -> None:
             deadline = time.time() - expiry_seconds
             candidates = {os.path.abspath(p) for p in logs}
-            if process_isolated:
+            if process_isolated or archive_tmp_pattern is not None:
                 try:
                     with os.scandir(log_dir_abs) as entries:
                         for entry in entries:
-                            if entry.name.startswith(pid_prefix):
+                            name = entry.name
+                            if process_isolated and name.startswith(pid_prefix):
+                                try:
+                                    if entry.is_file(follow_symlinks=False):
+                                        candidates.add(os.path.abspath(entry.path))
+                                except OSError:
+                                    continue
+                            elif (
+                                archive_tmp_pattern is not None
+                                and name.startswith(file_prefix)
+                                and ".tmp." in name
+                            ):
                                 try:
                                     if entry.is_file(follow_symlinks=False):
                                         candidates.add(os.path.abspath(entry.path))
@@ -2549,7 +2562,7 @@ class YydsLogger:
         deadline = self._shutdown_deadline()
         self._active_shutdown_deadline = deadline
         try:
-            self._prepare_cleanup()
+            prepare_error = self._prepare_cleanup()
             await self._await_previous_shutdown_worker(deadline)
             if self._failed_handler_stops:
                 await self._run_in_worker(
@@ -2564,6 +2577,8 @@ class YydsLogger:
                     deadline,
                     deadline=deadline,
                 )
+            if prepare_error is not None:
+                raise prepare_error
         except BaseException as exc:
             self._mark_cleanup_failed(exc)
             raise
@@ -2589,12 +2604,14 @@ class YydsLogger:
         deadline = self._shutdown_deadline()
         self._active_shutdown_deadline = deadline
         try:
-            self._prepare_cleanup()
+            prepare_error = self._prepare_cleanup()
             self._wait_previous_shutdown_worker_sync(deadline)
             self._retry_failed_handler_stops(strict=True)
             # wait=True drains managed queues before retiring their sinks.
             self._remove_handlers(wait=True, strict=True)
             self._remove_remaining_handlers(strict=True)
+            if prepare_error is not None:
+                raise prepare_error
         except BaseException as exc:
             self._mark_cleanup_failed(exc)
             raise
@@ -2613,15 +2630,20 @@ class YydsLogger:
             self._cleanup_event.clear()
             return "owner"
 
-    def _prepare_cleanup(self) -> None:
-        self._restore_exception_handler()
-        self._release_global_resource("exception_hooks")
-
-        self._restore_std_logging()
-        self._release_global_resource("stdlib_logging")
-
-        self._restore_signal_handlers()
-        self._release_global_resource("signal_handlers")
+    def _prepare_cleanup(self) -> Optional[BaseException]:
+        first_error: Optional[BaseException] = None
+        for restore_fn, resource_name in (
+            (self._restore_exception_handler, "exception_hooks"),
+            (self._restore_std_logging, "stdlib_logging"),
+            (self._restore_signal_handlers, "signal_handlers"),
+        ):
+            try:
+                restore_fn()
+                self._release_global_resource(resource_name)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        return first_error
 
     def _wait_for_cleanup_sync(self, deadline: Optional[float]) -> None:
         remaining = self._remaining_timeout(deadline)

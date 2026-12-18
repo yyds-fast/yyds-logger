@@ -307,7 +307,14 @@ def setup_signal_handlers(logger) -> None:
                         pass
             finally:
                 worker = getattr(owner, "_signal_cleanup_thread", None)
-                if worker is not None and worker.is_alive():
+                stop_ev = getattr(owner, "_signal_cleanup_stop", None)
+                worker_active = (
+                    worker is not None
+                    and worker.is_alive()
+                    and (stop_ev is None or not stop_ev.is_set())
+                    and getattr(owner, "_cleanup_state", "open") == "open"
+                )
+                if worker_active:
                     owner._signal_cleanup_event.set()
                 elif previous == signal.SIG_DFL and frame is not None:
                     owner._signal_cleanup_default_signal = None
@@ -399,6 +406,12 @@ def restore_signal_handlers(logger) -> None:
     if not logger._prev_signal_handlers:
         if isinstance(finalizer_state, dict):
             finalizer_state["signal_state"] = None
+        return
+    if threading.current_thread() is not threading.main_thread():
+        # ``signal.signal()`` is only permitted from the interpreter's main thread.
+        # The background cleanup worker has been signalled to stop; if a signal
+        # arrives later on the main thread, our installed handler will restore the
+        # previous handler and forward it transparently.
         return
     remaining_previous = {}
     remaining_installed = {}

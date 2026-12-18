@@ -94,7 +94,7 @@ import sys
 import threading
 import warnings
 from collections import namedtuple
-from inspect import isclass, iscoroutinefunction, isgeneratorfunction
+from inspect import isasyncgenfunction, isclass, iscoroutinefunction, isgeneratorfunction
 from multiprocessing import current_process, get_context
 from multiprocessing.context import BaseContext
 from os.path import basename, splitext
@@ -242,12 +242,14 @@ class Core:
     def __getstate__(self):
         state = self.__dict__.copy()
         state["thread_locals"] = None
+        state["context"] = None
         state["lock"] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.thread_locals = threading.local()
+        self.context = ContextVar("loguru_context", default={})
         self.lock = create_logger_lock()
 
 
@@ -1371,6 +1373,17 @@ class Logger:
                             return await function(*args, **kwargs)
                         return default
 
+                elif isasyncgenfunction(function):
+
+                    async def catch_wrapper(*args, **kwargs):
+                        with catcher:
+                            agen = function(*args, **kwargs)
+                            try:
+                                async for item in agen:
+                                    yield item
+                            finally:
+                                await agen.aclose()
+
                 elif isgeneratorfunction(function):
 
                     def catch_wrapper(*args, **kwargs):
@@ -1864,7 +1877,18 @@ class Logger:
                 else:
                     self.disable(name)
 
-        return [self.add(**params) for params in handlers]
+        added_ids = []
+        try:
+            for params in handlers:
+                added_ids.append(self.add(**params))
+        except BaseException:
+            for handler_id in added_ids:
+                try:
+                    self.remove(handler_id)
+                except Exception:
+                    pass
+            raise
+        return added_ids
 
     def _change_activation(self, name, status):
         if not (name is None or isinstance(name, str)):
@@ -1907,7 +1931,7 @@ class Logger:
             self._core.enabled = enabled
 
     @staticmethod
-    def parse(file, pattern, *, cast={}, chunk=2**16):  # noqa: B006
+    def parse(file, pattern, *, cast={}, chunk=2**16, encoding=None):  # noqa: B006
         """Parse raw logs and extract each entry as a |dict|.
 
         The logging format has to be specified as the regex ``pattern``, it will then be
@@ -1929,6 +1953,8 @@ class Logger:
         chunk : |int|, optional
             The number of bytes read while iterating through the logs, this avoids having to load
             the whole file in memory.
+        encoding : |str|, optional
+            Encoding passed to |open| when ``file`` is a path (for example ``"utf-8"``).
 
         Yields
         ------
@@ -1958,7 +1984,7 @@ class Logger:
 
             @contextlib.contextmanager
             def opener():
-                with open(str(file)) as fileobj:
+                with open(str(file), encoding=encoding) as fileobj:
                     yield fileobj
 
         elif hasattr(file, "read") and callable(file.read):

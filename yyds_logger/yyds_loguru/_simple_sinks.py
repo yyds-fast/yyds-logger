@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+import types
 
 from ._asyncio_loop import get_running_loop, get_task_loop
 from ._locks_machinery import create_leaf_lock
@@ -43,6 +44,10 @@ class StandardSink:
         raw_record = message.record
         message = str(message)
         exc = raw_record["exception"]
+        exc_info = None
+        if exc is not None and isinstance(exc.value, BaseException):
+            tb = exc.traceback if isinstance(exc.traceback, types.TracebackType) else None
+            exc_info = (exc.type, exc.value, tb)
         record = logging.getLogger().makeRecord(
             raw_record["name"],
             raw_record["level"].no,
@@ -50,11 +55,11 @@ class StandardSink:
             raw_record["line"],
             message,
             (),
-            (exc.type, exc.value, exc.traceback) if exc else None,
+            exc_info,
             raw_record["function"],
             {"extra": raw_record["extra"]},
         )
-        if exc:
+        if exc_info is not None:
             record.exc_text = "\n"
         record.levelname = raw_record["level"].name
         self._handler.handle(record)

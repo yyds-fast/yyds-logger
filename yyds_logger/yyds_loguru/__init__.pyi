@@ -161,7 +161,7 @@ class FileHandlerConfig(TypedDict, total=False):
     shutdown_timeout: Optional[float]
     context: Optional[Union[str, BaseContext]]
     catch: bool
-    rotation: Optional[Union[str, int, time, timedelta, RotationFunction]]
+    rotation: Optional[Union[str, int, float, time, timedelta, RotationFunction]]
     retention: Optional[Union[str, int, timedelta, RetentionFunction]]
     compression: Optional[Union[str, CompressionFunction]]
     async_compression: bool
@@ -354,7 +354,8 @@ class Logger:
         pattern: Union[str, Pattern[str]],
         *,
         cast: Union[Dict[str, Callable[[str], Any]], Callable[[Dict[str, str]], None]] = ...,
-        chunk: int = ...
+        chunk: int = ...,
+        encoding: Optional[str] = ...
     ) -> Generator[Dict[str, Any], None, None]: ...
     @overload
     def parse(

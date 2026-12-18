@@ -1,9 +1,11 @@
 import logging
 import asyncio
 import contextlib
+from datetime import timedelta
 import io
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -4197,3 +4199,502 @@ def test_reconfigure_same_path_has_no_toctou_permission_error_during_rotation(tm
             logger.reconfigure(file_level="INFO")
     finally:
         logger.cleanup()
+
+
+def test_async_compression_retention_never_deletes_queued_or_active_files(tmp_path):
+    from yyds_logger.yyds_loguru import create_logger
+
+    # 1. Rapid {time} rotations with retention=2 must not delete queued or active files.
+    dir_r2 = tmp_path / "r2"
+    dir_r2.mkdir()
+    lg = create_logger(register_atexit=False)
+    hid = lg.add(
+        str(dir_r2 / "t_{time:YYYYMMDD_HHmmss_SSSSSS}.log"),
+        rotation="100 B",
+        retention=2,
+        compression="gz",
+        async_compression=True,
+        format="{message}",
+    )
+    handler = lg._core.handlers[hid]
+    for i in range(60):
+        lg.info(f"msg-{i:03d}-" + "x" * 60)
+    lg.remove(hid)
+
+    files = sorted(p.name for p in dir_r2.iterdir())
+    assert handler._sink_errors == 0
+    assert handler._sink.pending_compressions == 0
+    gz_files = [f for f in files if f.endswith(".gz")]
+    log_files = [f for f in files if f.endswith(".log")]
+    assert len(gz_files) <= 2
+    assert len(log_files) == 1
+    assert "msg-059-" in (dir_r2 / log_files[0]).read_text(encoding="utf-8")
+
+    # 2. retention=0 + async_compression=True must preserve the final active file across stop().
+    dir_r0 = tmp_path / "r0"
+    dir_r0.mkdir()
+    lg0 = create_logger(register_atexit=False)
+    hid0 = lg0.add(
+        str(dir_r0 / "r0_{time:YYYYMMDD_HHmmss_SSSSSS}.log"),
+        rotation="100 B",
+        retention=0,
+        compression="gz",
+        async_compression=True,
+        format="{message}",
+    )
+    handler0 = lg0._core.handlers[hid0]
+    for i in range(40):
+        lg0.info(f"r0-{i:03d}-" + "y" * 60)
+    lg0.remove(hid0)
+
+    files0 = sorted(p.name for p in dir_r0.iterdir())
+    assert handler0._sink_errors == 0
+    log_files0 = [f for f in files0 if f.endswith(".log")]
+    assert len(log_files0) == 1
+    assert "r0-039-" in (dir_r0 / log_files0[0]).read_text(encoding="utf-8")
+
+    # 3. High-volume burst (>32 queued -> synchronous fallback concurrent with _bg_worker).
+    dir_burst = tmp_path / "burst"
+    dir_burst.mkdir()
+    lgb = create_logger(register_atexit=False)
+    hidb = lgb.add(
+        str(dir_burst / "burst.log"),
+        rotation="100 B",
+        retention=3,
+        compression="gz",
+        async_compression=True,
+        format="{message}",
+    )
+    handlerb = lgb._core.handlers[hidb]
+    for i in range(180):
+        lgb.info(f"burst-{i:04d}-" + "z" * 80)
+    lgb.remove(hidb)
+
+    filesb = sorted(p.name for p in dir_burst.iterdir())
+    assert handlerb._sink_errors == 0
+    assert not any(".tmp." in f for f in filesb)
+    assert "burst.log" in filesb
+    assert "burst-0179-" in (dir_burst / "burst.log").read_text(encoding="utf-8")
+
+
+def test_multiprocessing_spawn_and_cross_process_complete_after_parent_flushes(tmp_path):
+    repo_root = str(Path(__file__).resolve().parents[1])
+    script = tmp_path / "spawn_complete_check.py"
+    log_path = tmp_path / "spawn.log"
+    script.write_text(
+        f"""
+import multiprocessing as mp
+from pathlib import Path
+from yyds_logger.yyds_loguru import create_logger
+
+def worker(lg, ready, go):
+    ready.set()
+    go.wait(timeout=10)
+    lg.info("child-spawn-msg")
+    lg.complete(timeout=5.0)
+
+if __name__ == "__main__":
+    ctx = mp.get_context("spawn")
+    lg = create_logger(register_atexit=False)
+    hid = lg.add(
+        {str(log_path)!r},
+        enqueue=True,
+        queue_backend="multiprocessing",
+        context=ctx,
+        format="{{message}}",
+    )
+    lg.info("parent-1")
+    ready = ctx.Event()
+    go = ctx.Event()
+    proc = ctx.Process(target=worker, args=(lg, ready, go))
+    proc.start()
+    assert ready.wait(timeout=10)
+    # Advance parent local _flush_seq beyond child's initial 0 before child flushes.
+    lg.complete(timeout=5.0)
+    lg.complete(timeout=5.0)
+    go.set()
+    proc.join(timeout=10)
+    assert proc.exitcode == 0, f"child exitcode={{proc.exitcode}}"
+    lg.info("parent-2")
+    lg.complete(timeout=5.0)
+    lg.remove(hid)
+""",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONPATH": repo_root}
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    content = log_path.read_text(encoding="utf-8")
+    assert "parent-1\n" in content
+    assert "child-spawn-msg\n" in content
+    assert "parent-2\n" in content
+
+
+def test_local_complete_ignores_stale_remote_flush_marker(tmp_path):
+    from yyds_logger.yyds_loguru import create_logger
+    from yyds_logger.yyds_loguru._handler import _FLUSH_MARKER
+
+    lg = create_logger(register_atexit=False)
+    gate = threading.Event()
+    seen = []
+
+    def slow_sink(msg):
+        if "hold" in str(msg):
+            gate.wait(timeout=2.0)
+        seen.append(str(msg).strip())
+
+    hid = lg.add(slow_sink, enqueue=True, queue_backend="thread", format="{message}")
+    handler = lg._core.handlers[hid]
+    try:
+        lg.info("hold")
+        # Inject a stale remote flush marker (seq=None) ahead of a new log record.
+        handler._queue.put((_FLUSH_MARKER, None))
+        lg.info("after-stale-remote")
+
+        releaser = threading.Timer(0.15, gate.set)
+        releaser.start()
+        try:
+            lg.complete(timeout=2.0)
+        finally:
+            gate.set()
+            releaser.cancel()
+        assert "after-stale-remote" in seen
+    finally:
+        lg.remove(hid)
+
+
+def test_file_sink_retention_rejects_negative_and_bool_values():
+    from yyds_logger.yyds_loguru._file_sink import FileSink
+
+    for bad in (-1, -100, True, False, timedelta(seconds=-5), "-5 days"):
+        with pytest.raises(ValueError):
+            FileSink._make_retention_function(bad)
+
+    assert FileSink._make_retention_function(0) is not None
+    assert FileSink._make_retention_function(3) is not None
+    assert FileSink._make_retention_function(timedelta(0)) is not None
+    assert FileSink._make_retention_function("0 seconds") is not None
+
+
+def test_standard_sink_defer_format_exc_info_obeys_logging_contract():
+    import traceback
+    from yyds_logger.yyds_loguru import create_logger
+
+    records = []
+
+    class StrictExcHandler(logging.Handler):
+        def emit(self, record):
+            if record.exc_info is not None:
+                # Downstream integrations (Sentry/OTel/formatters) require valid exc_info.
+                traceback.format_exception(*record.exc_info)
+            records.append((record.exc_info, record.getMessage()))
+
+    # 1. defer_format=True: record.exc_info must not contain bool/str placeholders.
+    lg = create_logger(register_atexit=False)
+    hid = lg.add(
+        StrictExcHandler(),
+        enqueue=True,
+        queue_backend="thread",
+        defer_format=True,
+        catch=False,
+        format="{message}",
+    )
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        lg.exception("defer-std-exc")
+    lg.complete()
+    lg.remove(hid)
+
+    assert len(records) == 1
+    assert records[0][0] is None
+    assert "ZeroDivisionError" in records[0][1]
+
+    # 2. Sync StandardSink still preserves real (type, BaseException, TracebackType).
+    records.clear()
+    lg_sync = create_logger(register_atexit=False)
+    hid_sync = lg_sync.add(StrictExcHandler(), enqueue=False, catch=False, format="{message}")
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        lg_sync.exception("sync-std-exc")
+    lg_sync.remove(hid_sync)
+
+    assert len(records) == 1
+    assert records[0][0] is not None
+    assert records[0][0][0] is ZeroDivisionError
+    assert isinstance(records[0][0][1], ZeroDivisionError)
+
+
+def test_logger_parse_encoding_and_stub_signatures(tmp_path):
+    from yyds_logger.yyds_loguru import create_logger
+
+    lg = create_logger(register_atexit=False)
+    zh_log = tmp_path / "utf8_zh.log"
+    zh_log.write_text("INFO | 启动成功\nERROR | 磁盘告警\n", encoding="utf-8")
+
+    parsed = list(lg.parse(zh_log, r"(?P<lvl>\w+) \| (?P<msg>.*)", encoding="utf-8"))
+    assert parsed == [
+        {"lvl": "INFO", "msg": "启动成功"},
+        {"lvl": "ERROR", "msg": "磁盘告警"},
+    ]
+
+    pyi_path = Path(__file__).resolve().parents[1] / "yyds_logger" / "yyds_loguru" / "__init__.pyi"
+    pyi_text = pyi_path.read_text(encoding="utf-8")
+    assert "rotation: Optional[Union[str, int, float, time, timedelta, RotationFunction]]" in pyi_text
+    assert "encoding: Optional[str] = ..." in pyi_text
+
+
+def test_worker_thread_cleanup_with_signal_handlers_flushes_and_closes_cleanly(tmp_path):
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    forwarded = []
+
+    def app_handler(signum, frame):
+        forwarded.append(signum)
+
+    signal.signal(signal.SIGTERM, app_handler)
+    try:
+        lg = YydsLogger(
+            "worker-sig-clean",
+            log_dir=str(tmp_path),
+            console_level="OFF",
+            enqueue=True,
+            queue_backend="thread",
+            compression=None,
+        )
+        lg.setup_signal_handlers()
+        lg.info("worker-flushed-marker")
+
+        err = []
+
+        def run_cleanup():
+            try:
+                lg.cleanup()
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=run_cleanup)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert err == []
+        assert lg._cleanup_state == "closed"
+        assert "worker-flushed-marker" in (tmp_path / "worker-sig-clean.log").read_text(encoding="utf-8")
+
+        # Installed handler on main thread transparently restores and forwards.
+        installed = signal.getsignal(signal.SIGTERM)
+        installed(signal.SIGTERM, None)
+        assert forwarded == [signal.SIGTERM]
+        assert signal.getsignal(signal.SIGTERM) is app_handler
+
+        # Global signal_handlers resource was released so a successor logger can claim it.
+        lg2 = YydsLogger(
+            "worker-sig-successor",
+            log_dir=str(tmp_path),
+            console_level="OFF",
+            enqueue=False,
+            compression=None,
+        )
+        try:
+            lg2.setup_signal_handlers()
+        finally:
+            lg2.cleanup()
+
+        # Even if a hook restore raises, cleanup still flushes and closes handlers before re-raising.
+        lg3 = YydsLogger(
+            "hook-fail-still-flushes",
+            log_dir=str(tmp_path),
+            console_level="OFF",
+            enqueue=True,
+            queue_backend="thread",
+            compression=None,
+        )
+        lg3.info("must-flush-despite-hook-error")
+        lg3._restore_std_logging = lambda: (_ for _ in ()).throw(RuntimeError("hook-boom"))  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="hook-boom"):
+            lg3.cleanup()
+        assert "must-flush-despite-hook-error" in (
+            tmp_path / "hook-fail-still-flushes.log"
+        ).read_text(encoding="utf-8")
+        assert len(lg3.logger._core.handlers) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        signal.signal(signal.SIGINT, previous_sigint)
+
+
+def test_archive_retention_cleans_dead_pid_tmp_when_process_isolation_disabled(tmp_path):
+    dead_pid = 9999998
+    live_pid = os.getpid()
+    old_ts = time.time() - 3600
+
+    dead_tmp = tmp_path / f"nopid.2026-01-01_00-00-00.log.gz.tmp.{dead_pid}.12345"
+    live_tmp = tmp_path / f"nopid.2026-01-01_00-00-00.log.gz.tmp.{live_pid}.12345"
+    dead_tmp.write_bytes(b"stale-tmp")
+    live_tmp.write_bytes(b"active-tmp")
+    os.utime(dead_tmp, (old_ts, old_ts))
+    os.utime(live_tmp, (old_ts, old_ts))
+
+    lg = YydsLogger(
+        "nopid",
+        log_dir=str(tmp_path),
+        process_isolation=False,
+        rotation="100 B",
+        retention="10 seconds",
+        compression="gz",
+        async_compression=False,
+        enqueue=False,
+        console_level="OFF",
+    )
+    try:
+        for i in range(6):
+            lg.info("x" * 60 + f" {i}")
+    finally:
+        lg.cleanup()
+
+    assert not dead_tmp.exists()
+    assert live_tmp.exists()
+
+
+def test_datetime_microsecond_token_zoneinfo_and_negative_subminute_offsets():
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from yyds_logger.yyds_loguru._datetime import datetime as lg_dt
+
+    dt_utc = lg_dt(2026, 1, 1, 0, 0, 0, 500000, tzinfo=timezone.utc)
+    assert f"{dt_utc:x}" == str(1767225600 * 1_000_000 + 500_000)
+
+    dt_utc_999 = lg_dt(2026, 1, 1, 0, 0, 0, 999999, tzinfo=timezone.utc)
+    assert f"{dt_utc_999:x}" == str(1767225600 * 1_000_000 + 999_999)
+
+    dt_pre_epoch = lg_dt(1969, 12, 31, 23, 59, 59, 500000, tzinfo=timezone.utc)
+    assert f"{dt_pre_epoch:x}" == "-500000"
+
+    ny = ZoneInfo("America/New_York")
+    dt_winter = lg_dt(2026, 1, 15, 12, 0, 0, 0, tzinfo=ny)
+    dt_summer = lg_dt(2026, 7, 15, 12, 0, 0, 0, tzinfo=ny)
+    assert f"{dt_winter:Z}" == "-05:00"
+    assert f"{dt_winter:ZZ}" == "-0500"
+    assert f"{dt_summer:Z}" == "-04:00"
+    assert f"{dt_summer:ZZ}" == "-0400"
+
+    dt_neg_30 = lg_dt(2026, 1, 1, 0, 0, 0, 0, tzinfo=timezone(timedelta(seconds=-30)))
+    dt_neg_90 = lg_dt(2026, 1, 1, 0, 0, 0, 0, tzinfo=timezone(timedelta(seconds=-90)))
+    assert f"{dt_neg_30:Z}" == "-00:00:30"
+    assert f"{dt_neg_90:Z}" == "-00:01:30"
+
+
+def test_logger_catch_supports_async_generators():
+    from yyds_logger.yyds_loguru import create_logger
+
+    buf = io.StringIO()
+    lg = create_logger(register_atexit=False)
+    hid = lg.add(buf, format="{message}")
+    closed_flags = []
+
+    @lg.catch(reraise=False)
+    async def suppressed_agen():
+        try:
+            yield 1
+            raise ValueError("agen-suppressed")
+        finally:
+            closed_flags.append("suppressed-closed")
+
+    @lg.catch(reraise=True)
+    async def reraised_agen():
+        yield "a"
+        raise RuntimeError("agen-reraised")
+
+    @lg.catch(reraise=False)
+    async def early_break_agen():
+        try:
+            yield 10
+            yield 20
+        finally:
+            closed_flags.append("early-break-closed")
+
+    async def scenario():
+        items = [x async for x in suppressed_agen()]
+        assert items == [1]
+
+        seen_r = []
+        with pytest.raises(RuntimeError, match="agen-reraised"):
+            async for item in reraised_agen():
+                seen_r.append(item)
+        assert seen_r == ["a"]
+
+        agen = early_break_agen()
+        assert await agen.__anext__() == 10
+        await agen.aclose()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        lg.remove(hid)
+
+    output = buf.getvalue()
+    assert "agen-suppressed" in output
+    assert "agen-reraised" in output
+    assert "GeneratorExit" not in output
+    assert "suppressed-closed" in closed_flags
+    assert "early-break-closed" in closed_flags
+
+
+def test_logger_configure_cleans_up_partial_handlers_on_failure(tmp_path):
+    from yyds_logger.yyds_loguru import create_logger
+
+    lg = create_logger(register_atexit=False)
+    with pytest.raises(ValueError, match="Cannot parse rotation"):
+        lg.configure(
+            handlers=[
+                {"sink": str(tmp_path / "h1.log"), "enqueue": True, "queue_backend": "thread"},
+                {"sink": str(tmp_path / "h2.log"), "rotation": "INVALID_ROTATION"},
+            ]
+        )
+    assert lg._core.handlers == {}
+
+
+def test_file_sink_bom_encoding_tracks_exact_file_size_across_rotations(tmp_path):
+    from yyds_logger.yyds_loguru import create_logger
+
+    for enc in ("utf-16", "utf-32", "utf-8-sig"):
+        lg = create_logger(register_atexit=False)
+        log_path = tmp_path / f"bom_{enc}.log"
+        hid = lg.add(str(log_path), encoding=enc, rotation=160, format="{message}")
+        sink = lg._core.handlers[hid]._sink
+        try:
+            for i in range(12):
+                lg.info(f"msg-{i:02d}-abcd")
+                sink._file.flush()
+                assert sink._file_size == os.path.getsize(log_path), (
+                    f"{enc} step {i}: tracked={sink._file_size} actual={os.path.getsize(log_path)}"
+                )
+        finally:
+            lg.remove(hid)
+
+        # Also test write_batch on BOM encoding.
+        lg2 = create_logger(register_atexit=False)
+        log_path2 = tmp_path / f"bom_batch_{enc}.log"
+        hid2 = lg2.add(
+            str(log_path2),
+            encoding=enc,
+            rotation=1024,
+            enqueue=True,
+            queue_backend="thread",
+            format="{message}",
+        )
+        sink2 = lg2._core.handlers[hid2]._sink
+        try:
+            for i in range(8):
+                lg2.info(f"batch-{i:02d}-xy")
+            lg2.complete()
+            sink2._file.flush()
+            assert sink2._file_size == os.path.getsize(log_path2)
+        finally:
+            lg2.remove(hid2)

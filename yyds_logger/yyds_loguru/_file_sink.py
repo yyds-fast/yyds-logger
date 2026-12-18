@@ -22,6 +22,7 @@ from ._datetime import aware_now
 
 _FILE_LOCKS = weakref.WeakValueDictionary()
 _FILE_LOCKS_GUARD = threading.Lock()
+_COMPRESSION_TMP_RE = re.compile(r"\.tmp\.\d+\.\d+(?:\.\d+)?$")
 
 
 def _after_fork_child_file_locks():
@@ -308,6 +309,10 @@ class FileSink:
             self._fast_rotation_fn = self._rotation_function
             self._size_limit = self._rotation_function.keywords.get("size_limit")
         self._is_utf8 = str(self.encoding).lower().replace("_", "-") in {"utf8", "utf-8"}
+        try:
+            self._bom_len = 0 if self._is_utf8 else len("".encode(self.encoding))
+        except LookupError:
+            self._bom_len = 0
 
         self._file = None
         self._file_path = None
@@ -321,10 +326,13 @@ class FileSink:
         self._bg_lock = threading.Lock()
         self._bg_cond = threading.Condition(self._bg_lock)
         self._bg_queue = collections.deque()
+        self._bg_in_flight = None
+        self._bg_pending_paths = set()
         self._bg_thread = None
         self._bg_pid = None
         self._bg_stopped = False
         self._bg_error_callback = None
+        self._retention_lock = threading.Lock()
 
         if not delay:
             with self._lock:
@@ -335,7 +343,14 @@ class FileSink:
     def _message_byte_len(self, message):
         if self._is_utf8 and message.isascii():
             return len(message)
-        return len(message.encode(self.encoding, errors="replace"))
+        size = len(message.encode(self.encoding, errors="replace"))
+        if self._bom_len:
+            size -= self._bom_len
+        return size
+
+    def _advance_file_size(self, payload_bytes, text):
+        bom = self._bom_len if (self._bom_len and self._file_size == 0 and text) else 0
+        self._file_size += payload_bytes + bom
 
     def _should_rotate_size(self, msg_bytes):
         return self._file_size > 0 and (self._file_size + msg_bytes > self._size_limit)
@@ -379,7 +394,7 @@ class FileSink:
             except OSError:
                 self._sync_file_size()
                 raise
-            self._file_size += msg_bytes
+            self._advance_file_size(msg_bytes, message)
             if post_rotate_error is not None:
                 raise post_rotate_error
             return
@@ -399,7 +414,7 @@ class FileSink:
             self._sync_file_size()
             raise
         if self._size_limit is not None:
-            self._file_size += self._message_byte_len(message)
+            self._advance_file_size(self._message_byte_len(message), message)
         if post_rotate_error is not None:
             raise post_rotate_error
 
@@ -437,10 +452,9 @@ class FileSink:
                 and self._rotation_function is self._fast_rotation_fn
             ):
                 combined = "".join(messages)
-                if self._is_utf8 and combined.isascii():
-                    total_bytes = len(combined)
-                else:
-                    total_bytes = len(combined.encode(self.encoding, errors="replace"))
+                payload_bytes = self._message_byte_len(combined)
+                bom = self._bom_len if (self._bom_len and self._file_size == 0 and combined) else 0
+                total_bytes = payload_bytes + bom
                 if self._file_size + total_bytes <= self._size_limit:
                     try:
                         self._file.write(combined)
@@ -499,7 +513,10 @@ class FileSink:
         self._bg_error_callback = None
         self._bg_thread = None
         self._bg_queue = collections.deque()
+        self._bg_in_flight = None
+        self._bg_pending_paths = set()
         self._bg_stopped = True
+        self._retention_lock = threading.Lock()
         if file_obj is not None:
             try:
                 fd = file_obj.fileno()
@@ -522,7 +539,8 @@ class FileSink:
         if not self._async_compression or self._bg_pid != os.getpid():
             return 0
         with self._bg_lock:
-            return sum(1 for item in self._bg_queue if item is not None)
+            queued = sum(1 for item in self._bg_queue if item is not None)
+            return queued + (1 if self._bg_in_flight is not None else 0)
 
     def tasks_to_complete(self):
         return []
@@ -577,48 +595,85 @@ class FileSink:
             result = None
 
         if not result or result[ST_DEV] != self._file_dev or result[ST_INO] != self._file_ino:
-            self._close_file()
-            self._create_dirs(filepath)
-            self._create_file(filepath)
+            self._protect_bg_path(filepath)
+            try:
+                self._close_file()
+                self._create_dirs(filepath)
+                self._create_file(filepath)
+            finally:
+                self._clear_bg_pending_paths()
         elif self._size_limit is not None and result.st_size < self._file_size:
             self._file_size = result.st_size
+
+    def _protect_bg_path(self, path):
+        if path is not None and self._async_compression and self._bg_pid == os.getpid():
+            with self._bg_lock:
+                self._bg_pending_paths.add(os.path.normcase(os.path.abspath(path)))
+
+    def _clear_bg_pending_paths(self):
+        if self._async_compression and self._bg_pid == os.getpid():
+            with self._bg_lock:
+                self._bg_pending_paths.clear()
 
     def _terminate_file(self, *, is_rotating=False):
         old_path = self._file_path
         new_path = None
+        protected = False
 
-        if self._file is not None:
-            self._close_file()
+        if old_path is not None and (is_rotating or self._rotation_function is not None):
+            self._protect_bg_path(old_path)
+            protected = True
 
-        if is_rotating:
-            new_path = self._create_path()
-            self._create_dirs(new_path)
+        try:
+            if self._file is not None:
+                self._close_file()
 
-            if new_path == old_path:
-                try:
-                    creation_time = get_ctime(old_path)
-                    root, ext = os.path.splitext(old_path)
-                    renamed_path = generate_rename_path(root, ext, creation_time)
-                    os.rename(old_path, renamed_path)
-                    old_path = renamed_path
-                except FileNotFoundError:
-                    # External rotator (e.g. logrotate) already moved/removed old_path;
-                    # still open the fresh active file so the triggering record is not lost.
-                    old_path = None
+            if is_rotating:
+                new_path = self._create_path()
+                self._create_dirs(new_path)
+                self._protect_bg_path(new_path)
 
-            self._create_file(new_path)
-            set_ctime(new_path, datetime.datetime.now().timestamp())
+                if new_path == old_path:
+                    try:
+                        creation_time = get_ctime(old_path)
+                        root, ext = os.path.splitext(old_path)
+                        renamed_path = generate_rename_path(root, ext, creation_time)
+                        self._protect_bg_path(renamed_path)
+                        os.rename(old_path, renamed_path)
+                        old_path = renamed_path
+                    except FileNotFoundError:
+                        # External rotator (e.g. logrotate) already moved/removed old_path;
+                        # still open the fresh active file so the triggering record is not lost.
+                        old_path = None
 
-        if is_rotating or self._rotation_function is None:
-            if (
-                is_rotating
-                and self._async_compression
-                and not sys.is_finalizing()
-                and (self._compression_function is not None or self._retention_function is not None)
-            ):
-                if self._enqueue_post_rotation(old_path, new_path, is_rotating):
-                    return
-            self._run_post_rotation(old_path, new_path, is_rotating)
+                self._create_file(new_path)
+                set_ctime(new_path, datetime.datetime.now().timestamp())
+
+            if is_rotating or self._rotation_function is None:
+                if (
+                    is_rotating
+                    and self._async_compression
+                    and not sys.is_finalizing()
+                    and (self._compression_function is not None or self._retention_function is not None)
+                ):
+                    if self._enqueue_post_rotation(old_path, new_path, is_rotating):
+                        protected = False
+                        return
+                # Running synchronously: keep old_path protected during compression, then
+                # release transitional paths before retention runs (active file is already
+                # protected via self._file_path and new_path).
+                self._run_post_rotation(
+                    old_path,
+                    new_path,
+                    is_rotating,
+                    clear_pending_paths=protected,
+                )
+                protected = False
+        finally:
+            # On stop() with rotation enabled (is_rotating=False), keep the closed final
+            # active file protected until _drain_bg_worker() finishes any queued jobs.
+            if protected and (is_rotating or self._rotation_function is None):
+                self._clear_bg_pending_paths()
 
     @staticmethod
     def _make_fast_retention_matcher(glob_patterns):
@@ -640,38 +695,80 @@ class FileSink:
         return single_dir, combined
 
     def _collect_retention_logs(self, new_path, is_rotating):
+        normcase = os.path.normcase
+        abspath = os.path.abspath
+
+        # Scan the directory FIRST, then snapshot the excluded paths set.
+        # Every new or transitional file is registered in _bg_pending_paths /
+        # _file_path / _bg_queue / _bg_in_flight before it appears on disk, so
+        # snapshotting exclusions *after* the scan closes the TOCTOU window
+        # where a concurrent rotation creates a file mid-scan and retention
+        # deletes it before compression runs.
         if self._retention_dir is not None and self._retention_name_regex is not None:
-            logs = []
+            candidates = []
             matcher = self._retention_name_regex.match
-            normcase = os.path.normcase
             try:
                 with os.scandir(self._retention_dir) as entries:
                     for entry in entries:
-                        if not matcher(normcase(entry.name)):
+                        name = entry.name
+                        if _COMPRESSION_TMP_RE.search(name):
+                            continue
+                        if not matcher(normcase(name)):
                             continue
                         try:
                             if not entry.is_file():
                                 continue
                         except OSError:
                             continue
-                        if is_rotating and os.path.abspath(entry.path) == new_path:
-                            continue
-                        logs.append(entry.path)
+                        candidates.append(entry.path)
             except OSError:
                 return []
-            return logs
+        else:
+            candidates = list(
+                {
+                    file
+                    for pattern in self._glob_patterns
+                    for file in glob.glob(pattern)
+                    if not _COMPRESSION_TMP_RE.search(os.path.basename(file))
+                    and os.path.isfile(file)
+                }
+            )
 
-        return list(
-            {
-                file
-                for pattern in self._glob_patterns
-                for file in glob.glob(pattern)
-                if os.path.isfile(file)
-                and (not is_rotating or os.path.abspath(file) != new_path)
-            }
-        )
+        excluded = set()
+        if is_rotating and new_path is not None:
+            excluded.add(normcase(abspath(new_path)))
+        if self._async_compression and self._bg_pid == os.getpid():
+            with self._bg_lock:
+                excluded.update(self._bg_pending_paths)
+                active_path = self._file_path
+                if active_path is not None:
+                    excluded.add(normcase(abspath(active_path)))
+                if self._bg_in_flight is not None:
+                    excluded.add(normcase(abspath(self._bg_in_flight)))
+                for item in self._bg_queue:
+                    if item is None:
+                        continue
+                    if item[0] is not None:
+                        excluded.add(normcase(abspath(item[0])))
+                    if item[1] is not None:
+                        excluded.add(normcase(abspath(item[1])))
+        else:
+            active_path = self._file_path
+            if active_path is not None:
+                excluded.add(normcase(abspath(active_path)))
 
-    def _run_post_rotation(self, old_path, new_path, is_rotating):
+        return [path for path in candidates if normcase(abspath(path)) not in excluded]
+
+    def _run_post_rotation(
+        self,
+        old_path,
+        new_path,
+        is_rotating,
+        *,
+        retention_lock=None,
+        clear_in_flight_cond=None,
+        clear_pending_paths=False,
+    ):
         compression_error = None
         if self._compression_function is not None and old_path is not None:
             try:
@@ -679,9 +776,23 @@ class FileSink:
             except Exception as exc:
                 compression_error = exc
 
+        if clear_in_flight_cond is not None:
+            with clear_in_flight_cond:
+                if self._bg_in_flight == old_path:
+                    self._bg_in_flight = None
+        if clear_pending_paths:
+            self._clear_bg_pending_paths()
+
         if self._retention_function is not None:
-            logs = self._collect_retention_logs(new_path, is_rotating)
-            self._retention_function(logs)
+            if retention_lock is None and self._async_compression and self._bg_pid == os.getpid():
+                retention_lock = self._retention_lock
+            if retention_lock is not None:
+                with retention_lock:
+                    logs = self._collect_retention_logs(new_path, is_rotating)
+                    self._retention_function(logs)
+            else:
+                logs = self._collect_retention_logs(new_path, is_rotating)
+                self._retention_function(logs)
 
         if compression_error is not None:
             raise compression_error
@@ -696,19 +807,31 @@ class FileSink:
             except Exception:
                 pass
 
-    def _bg_worker(self, queue_obj, cond_obj):
+    def _bg_worker(self, queue_obj, cond_obj, retention_lock):
         while True:
             with cond_obj:
                 while not queue_obj:
                     cond_obj.wait()
                 item = queue_obj.popleft()
-            if item is None:
-                return
+                if item is None:
+                    self._bg_in_flight = None
+                    return
+                self._bg_in_flight = item[0]
             old_path, new_path, is_rotating = item
             try:
-                self._run_post_rotation(old_path, new_path, is_rotating)
+                self._run_post_rotation(
+                    old_path,
+                    new_path,
+                    is_rotating,
+                    retention_lock=retention_lock,
+                    clear_in_flight_cond=cond_obj,
+                )
             except Exception as exc:
                 self._notify_bg_error(exc)
+            finally:
+                with cond_obj:
+                    if self._bg_in_flight == old_path:
+                        self._bg_in_flight = None
 
     def _enqueue_post_rotation(self, old_path, new_path, is_rotating):
         pid = os.getpid()
@@ -716,9 +839,12 @@ class FileSink:
             self._bg_lock = threading.Lock()
             self._bg_cond = threading.Condition(self._bg_lock)
             self._bg_queue = collections.deque()
+            self._bg_in_flight = None
+            self._bg_pending_paths = set()
             self._bg_thread = None
             self._bg_stopped = False
             self._bg_pid = pid
+            self._retention_lock = threading.Lock()
         with self._bg_cond:
             if self._bg_stopped or len(self._bg_queue) >= 32:
                 return False
@@ -726,7 +852,7 @@ class FileSink:
             if self._bg_thread is None or not self._bg_thread.is_alive():
                 worker = threading.Thread(
                     target=self._bg_worker,
-                    args=(self._bg_queue, self._bg_cond),
+                    args=(self._bg_queue, self._bg_cond, self._retention_lock),
                     daemon=True,
                     name="loguru-compress",
                 )
@@ -736,13 +862,13 @@ class FileSink:
                     self._bg_queue.pop()
                     return False
                 self._bg_thread = worker
+            self._bg_pending_paths.clear()
             self._bg_cond.notify()
             return True
 
     def _drain_bg_worker(self):
         if self._bg_pid != os.getpid():
             return
-        pending = []
         worker = None
         with self._bg_cond:
             self._bg_stopped = True
@@ -751,18 +877,39 @@ class FileSink:
                 self._bg_queue.append(None)
                 self._bg_cond.notify_all()
             else:
-                while self._bg_queue:
-                    item = self._bg_queue.popleft()
-                    if item is not None:
-                        pending.append(item)
                 worker = None
         if worker is not None:
             worker.join()
-        for old_path, new_path, is_rotating in pending:
-            try:
-                self._run_post_rotation(old_path, new_path, is_rotating)
-            except Exception as exc:
-                self._notify_bg_error(exc)
+            self._clear_bg_pending_paths()
+            return
+        try:
+            while True:
+                with self._bg_cond:
+                    item = None
+                    while self._bg_queue:
+                        candidate = self._bg_queue.popleft()
+                        if candidate is not None:
+                            item = candidate
+                            break
+                    if item is None:
+                        return
+                    self._bg_in_flight = item[0]
+                old_path, new_path, is_rotating = item
+                try:
+                    self._run_post_rotation(
+                        old_path,
+                        new_path,
+                        is_rotating,
+                        clear_in_flight_cond=self._bg_cond,
+                    )
+                except Exception as exc:
+                    self._notify_bg_error(exc)
+                finally:
+                    with self._bg_cond:
+                        if self._bg_in_flight == old_path:
+                            self._bg_in_flight = None
+        finally:
+            self._clear_bg_pending_paths()
 
     @staticmethod
     def _make_glob_patterns(path):
@@ -827,9 +974,15 @@ class FileSink:
             if interval is None:
                 raise ValueError("Cannot parse retention from: '%s'" % retention)
             return FileSink._make_retention_function(interval)
+        if isinstance(retention, bool):
+            raise ValueError("Invalid retention: boolean values are not supported")
         if isinstance(retention, int):
+            if retention < 0:
+                raise ValueError("Invalid retention count: must be a non-negative integer")
             return partial(Retention.retention_count, number=retention)
         if isinstance(retention, datetime.timedelta):
+            if retention.total_seconds() < 0:
+                raise ValueError("Invalid retention duration: must be non-negative")
             return partial(Retention.retention_age, seconds=retention.total_seconds())
         if callable(retention):
             return retention

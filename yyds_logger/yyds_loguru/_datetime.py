@@ -1,3 +1,4 @@
+import math
 import re
 from calendar import day_abbr, day_name, month_abbr, month_name
 from datetime import datetime as datetime_
@@ -49,10 +50,15 @@ def _short_datetime_formatter(dt):
     )
 
 
-def _format_timezone(tzinfo, *, sep):
-    offset = tzinfo.utcoffset(None).total_seconds()
+def _format_timezone(dt, *, sep):
+    tzinfo = dt.tzinfo or timezone.utc
+    utcoffset = tzinfo.utcoffset(dt)
+    if utcoffset is None:
+        utcoffset = tzinfo.utcoffset(None)
+    offset = 0.0 if utcoffset is None else utcoffset.total_seconds()
     sign = "+" if offset >= 0 else "-"
-    (h, m), s = divmod(abs(offset // 60), 60), abs(offset) % 60
+    total = abs(offset)
+    (h, m), s = divmod(total // 60, 60), total % 60
     z = "%s%02d%s%02d" % (sign, h, sep, m)
     if s > 0:
         if s.is_integer():
@@ -133,11 +139,17 @@ def _compile_format_uncached(spec):
         "SSSSS": ("%05d", lambda t, dt: dt.microsecond // 10),
         "SSSSSS": ("%06d", lambda t, dt: dt.microsecond),
         "A": ("%s", lambda t, dt: "AM" if t.tm_hour < 12 else "PM"),
-        "Z": ("%s", lambda t, dt: _format_timezone(dt.tzinfo or timezone.utc, sep=":")),
-        "ZZ": ("%s", lambda t, dt: _format_timezone(dt.tzinfo or timezone.utc, sep="")),
+        "Z": ("%s", lambda t, dt: _format_timezone(dt, sep=":")),
+        "ZZ": ("%s", lambda t, dt: _format_timezone(dt, sep="")),
         "zz": ("%s", lambda t, dt: (dt.tzinfo or timezone.utc).tzname(dt) or ""),
         "X": ("%d", lambda t, dt: dt.timestamp()),
-        "x": ("%d", lambda t, dt: int(dt.timestamp() * 1000000 + dt.microsecond)),
+        "x": (
+            "%d",
+            lambda t, dt: (
+                int(math.floor(dt.replace(microsecond=0).timestamp())) * 1000000
+                + dt.microsecond
+            ),
+        ),
     }
 
     format_string = ""
